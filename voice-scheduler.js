@@ -1,25 +1,29 @@
 /* =========================================================================
- * SHADOW EDITS WORKFLOW — Voice-Input Task Scheduler Core Module
- * Pure parsing, sanitization, recurrence expansion, Web Speech API wrapper,
- * on-device recognition preference, and .ics / Google Calendar link helpers.
- * Zero external dependencies. Safe for both browser app and test harness.
+ * SHADOW EDITS WORKFLOW — Voice-Input Task, Schedule & Project Scheduler
+ * Smart deterministic (100% on-device, zero external AI API) intent &
+ * conversational clause extractor turning natural speech into clean,
+ * structured Shoot Projects, Schedule Blocks, or Tasks.
  * ========================================================================= */
 (function (global) {
   'use strict';
 
   const VOICE_CONSENT_KEY = 'se_voice_consent_v1';
-  const MAX_TRANSCRIPT_LEN = 500;
-  const MAX_TITLE_LEN = 200;
+  const MAX_TRANSCRIPT_LEN = 600;
+  const MAX_TITLE_LEN = 120;
+  const MAX_NOTES_LEN = 260;
 
   const VOICE_CONSENT_COPY = {
     title: 'Voice Input & Microphone Notice',
-    body: 'This app prefers your browser’s on-device speech recognition when supported. If on-device recognition is unavailable, your browser may send microphone audio to the browser vendor’s speech service (for example, Google in Chrome or Apple in Safari) to convert speech into text. This app never records, stores, or uploads audio files, and only saves task text after you review and confirm it.',
+    body: 'This app prefers your browser’s on-device speech recognition when supported. If on-device recognition is unavailable, your browser may send microphone audio to the browser vendor’s speech service (for example, Google in Chrome or Apple in Safari) to convert speech into text. This app never records, stores, or uploads audio files, and only saves structured text after you review and confirm it.',
     allowLabel: 'Allow & Start Mic',
     cancelLabel: 'Cancel'
   };
 
   const VALID_PRIORITIES = ['Low', 'Medium', 'High', 'Urgent'];
   const VALID_FREQS = ['none', 'daily', 'weekly', 'monthly'];
+  const VALID_PROJECT_STATUSES = ['Not Started', 'In Progress', 'Under Review', 'Completed', 'Delivered'];
+  const VALID_SCHEDULE_CATS = ['Editing', 'Shoot', 'Client Call', 'Review / Export', 'Admin', 'Break'];
+
   const DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
   const DAY_NAMES_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const DAY_WORD_TO_INDEX = {
@@ -32,19 +36,32 @@
     sat: 6, saturday: 6, saturdays: 6
   };
   const MONTH_WORD_TO_INDEX = {
-    jan: 0, january: 0,
-    feb: 1, february: 1,
-    mar: 2, march: 2,
-    apr: 3, april: 3,
-    may: 4,
-    jun: 5, june: 5,
-    jul: 6, july: 6,
-    aug: 7, august: 7,
-    sep: 8, sept: 8, september: 8,
-    oct: 9, october: 9,
-    nov: 10, november: 10,
-    dec: 11, december: 11
+    jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
+    may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7,
+    sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
   };
+  const NUMBER_WORDS = {
+    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+    ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+    seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50,
+    sixty: 60, seventy: 70, eighty: 80, ninety: 90, a: 1, an: 1, half: 0.5
+  };
+  const NUM_WORD_ALT = 'zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty';
+  const NUM_TOKEN_ALT = `(?:\\d+|${NUM_WORD_ALT})`;
+
+  // Words that must never be captured as a client/company name after "for" or "with"
+  const COMPANY_STOPWORDS = new Set([
+    'today', 'tomorrow', 'tonight', 'morning', 'afternoon', 'evening', 'night', 'noon', 'midnight',
+    'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+    'mon', 'tue', 'tues', 'wed', 'thu', 'thur', 'thurs', 'fri', 'sat', 'sun',
+    'this', 'next', 'that', 'these', 'those', 'me', 'us', 'you', 'him', 'her', 'them', 'myself',
+    'my', 'our', 'your', 'the', 'a', 'an', 'it', 'its', 'food', 'gym', 'workout', 'work', 'edit',
+    'editing', 'shoot', 'shooting', 'reel', 'reels', 'video', 'videos', 'project', 'task', 'call',
+    'meeting', 'sync', 'review', 'export', 'break', 'lunch', 'dinner', 'admin', 'client', 'brand',
+    'company', 'notes', 'note', 'music', 'sfx', 'captions', 'grade', 'grading', 'status', 'rate',
+    'minute', 'minutes', 'min', 'mins', 'hour', 'hours', 'hr', 'hrs', 'day', 'days', 'week', 'weeks',
+    'month', 'months', 'now', 'later', 'asap', 'urgent', 'free', 'fun', 'delivery', 'draft'
+  ]);
 
   // --- Sanitization & Validation ---
   function stripControlChars(str) {
@@ -55,12 +72,39 @@
     return stripControlChars(str).replace(/\s+/g, ' ').trim().slice(0, maxLen);
   }
 
+  function capitalizeFirst(str) {
+    const s = String(str || '').trim();
+    return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+  }
+
+  function titleCasePhrase(str) {
+    return String(str || '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(w => w.length <= 2 && w === w.toUpperCase() ? w : (w.charAt(0).toUpperCase() + w.slice(1)))
+      .join(' ');
+  }
+
+  function parseSpokenNumber(raw) {
+    if (raw === null || raw === undefined) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return null;
+    if (/^\d+(?:\.\d+)?k$/.test(s)) return Math.round(parseFloat(s) * 1000);
+    if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+    if (s === 'half a dozen') return 6;
+    if (s === 'a dozen' || s === 'dozen') return 12;
+    if (NUMBER_WORDS[s] !== undefined) return NUMBER_WORDS[s];
+    const parts = s.split(/[\s-]+/).filter(Boolean);
+    if (parts.length === 2 && NUMBER_WORDS[parts[0]] >= 20 && NUMBER_WORDS[parts[1]] >= 1 && NUMBER_WORDS[parts[1]] <= 9) {
+      return NUMBER_WORDS[parts[0]] + NUMBER_WORDS[parts[1]];
+    }
+    return null;
+  }
+
   function formatISODate(d) {
     const dt = d instanceof Date ? d : new Date(d);
-    const y = dt.getFullYear();
-    const m = String(dt.getMonth() + 1).padStart(2, '0');
-    const day = String(dt.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   }
 
   function parseISODateLocal(iso) {
@@ -91,8 +135,17 @@
 
   function normalizePriority(p) {
     const clean = String(p || 'Medium').trim().toLowerCase();
-    const found = VALID_PRIORITIES.find(v => v.toLowerCase() === clean);
-    return found || 'Medium';
+    return VALID_PRIORITIES.find(v => v.toLowerCase() === clean) || 'Medium';
+  }
+
+  function normalizeProjectStatus(s) {
+    const clean = String(s || 'Not Started').trim().toLowerCase();
+    return VALID_PROJECT_STATUSES.find(v => v.toLowerCase() === clean) || 'Not Started';
+  }
+
+  function normalizeScheduleCategory(c) {
+    const clean = String(c || 'Editing').trim().toLowerCase();
+    return VALID_SCHEDULE_CATS.find(v => v.toLowerCase() === clean) || 'Editing';
   }
 
   function normalizeRecurrence(rec) {
@@ -133,42 +186,161 @@
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
   }
 
-  // --- Core Natural-Language Parser ---
-  function parseVoiceCommand(rawInput, referenceDate) {
+  const COMPANY_BUSINESS_SUFFIXES = new Set([
+    'studio', 'studios', 'apparel', 'media', 'film', 'films', 'production', 'productions',
+    'agency', 'lab', 'labs', 'co', 'inc', 'ltd', 'llp', 'foods', 'cafe', 'kitchen', 'bakery',
+    'fitness', 'motors', 'realty', 'events', 'design', 'designs', 'tech', 'digital', 'group',
+    'wear', 'store', 'shop', 'works', 'collective', 'club', 'roasters', 'bistro', 'grill',
+    'hotel', 'hotels', 'resort', 'spa', 'clinic', 'dental', 'clothing', 'co.', 'records', 'house'
+  ]);
+  const PREPOSITION_STOPS = new Set([
+    'with', 'for', 'to', 'at', 'on', 'in', 'from', 'about', 'regarding', 'and', 'or', 'by', 'of',
+    'is', 'are', 'was', 'were', 'be', 'it', 'its', 'that', 'this', 'as', 'called', 'named', 'titled'
+  ]);
+  const CLIENT_EVENT_HEADS = new Set([
+    'call', 'calls', 'meeting', 'meetings', 'review', 'reviews', 'sync', 'feedback', 'shoot',
+    'shoots', 'brief', 'update', 'updates', 'check', 'checkin', 'check-in', 'visit', 'demo',
+    'pitch', 'work', 'project', 'projects', 'list', 'invoice', 'invoices', 'billing', 'onboarding',
+    'deck', 'presentation', 'notes', 'note', 'task', 'tasks', 'deadline', 'delivery'
+  ]);
+
+  // Extract a clean company name and tell the caller exactly how many words were consumed
+  // so trailing topic words (like "for Abel food reels 4") remain available for Project Name.
+  function extractCompanyTokens(raw) {
+    const tokens = String(raw || '').trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return { company: '', consumedCount: 0 };
+    const cleanTok = (t) => t.replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '');
+    const first = cleanTok(tokens[0]);
+    if (!first) return { company: '', consumedCount: 0 };
+    const firstLower = first.toLowerCase();
+    if (COMPANY_STOPWORDS.has(firstLower) || PREPOSITION_STOPS.has(firstLower)) {
+      return { company: '', consumedCount: 0 };
+    }
+    const kept = [first];
+    const firstIsUpper = /^[A-Z]/.test(first);
+    for (let i = 1; i < Math.min(3, tokens.length); i++) {
+      const tok = cleanTok(tokens[i]);
+      if (!tok) break;
+      const lower = tok.toLowerCase();
+      if (COMPANY_STOPWORDS.has(lower) || PREPOSITION_STOPS.has(lower)) break;
+      const isUpper = /^[A-Z]/.test(tok);
+      const isBizSuffix = COMPANY_BUSINESS_SUFFIXES.has(lower);
+      if (firstIsUpper && !isUpper && !isBizSuffix) break;
+      if (!firstIsUpper && !isBizSuffix) break;
+      kept.push(tok);
+    }
+    return { company: titleCasePhrase(kept.join(' ')), consumedCount: kept.length };
+  }
+
+  function cleanCompanyCandidate(raw) {
+    return extractCompanyTokens(raw).company;
+  }
+
+  function formatProjectNameFromTopic(topic) {
+    const t = titleCasePhrase(String(topic || '').replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, ''));
+    if (!t) return '';
+    if (/\b(shoot|project|campaign|lookbook|reels?|videos?|ads?|launch|series|collection|promo|vlog|trailer|film)\b/i.test(t)) {
+      return t;
+    }
+    // Single word like "food" -> "Food Shoot"
+    return t.split(/\s+/).length === 1 ? `${t} Shoot` : t;
+  }
+
+  function detectScheduleCategory(text) {
+    if (/\b(client\s+call|feedback\s+call|video\s+call|phone\s+call|zoom|google\s+meet|meeting|sync\s+call|call\s+with|sync\s+with)\b/i.test(text)) {
+      return 'Client Call';
+    }
+    if (/\b(shoot|filming|production|camera\s+day|on\s+set|outdoor\s+shoot|studio\s+shoot)\b/i.test(text)) {
+      return 'Shoot';
+    }
+    if (/\b(export|render|deliver|delivery|client\s+review|final\s+review|upload)\b/i.test(text)) {
+      return 'Review / Export';
+    }
+    if (/\b(break|lunch|dinner|rest|nap|screen\s+reset)\b/i.test(text)) {
+      return 'Break';
+    }
+    if (/\b(edit|editing|rough\s+cut|color\s+grade|colour\s+grade|sfx|sound\s+design|captions?|subtitles?|reel\s+\d+|cut\s+reel)\b/i.test(text)) {
+      return 'Editing';
+    }
+    return 'Admin';
+  }
+
+  function defaultTitleForCategory(cat) {
+    if (cat === 'Client Call') return 'Client Call';
+    if (cat === 'Shoot') return 'Shoot';
+    if (cat === 'Review / Export') return 'Review & Export';
+    if (cat === 'Break') return 'Break';
+    if (cat === 'Editing') return 'Editing Session';
+    return '';
+  }
+
+  function escapeRegex(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  // --- Core Smart Conversational Parser ---
+  function parseVoiceCommand(rawInput, referenceDate, options) {
     const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
       ? new Date(referenceDate.getTime())
       : new Date();
+    const opts = options && typeof options === 'object' ? options : {};
+    const knownCompanies = Array.isArray(opts.knownCompanies)
+      ? [...opts.knownCompanies].filter(Boolean).sort((a, b) => b.length - a.length)
+      : [];
+    const defaultRate = Number.isFinite(Number(opts.defaultRate)) && Number(opts.defaultRate) > 0
+      ? Number(opts.defaultRate)
+      : 3500;
 
     const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
     const warnings = [];
 
     if (!rawTranscript) {
       return {
+        target: 'task',
         title: '',
+        projectName: '',
+        company: '',
         date: formatISODate(ref),
+        deadline: formatISODate(ref),
         time: null,
         durationMins: 30,
+        category: 'Admin',
+        totalReels: 4,
+        completedReels: 0,
+        status: 'Not Started',
+        ratePerReel: defaultRate,
+        autoCreateTasks: true,
         recurrence: { freq: 'none', interval: 1, byDay: [] },
         priority: 'Medium',
-        target: 'task',
+        notes: '',
         rawTranscript: '',
-        warnings: ['No speech text received — type or speak a command like "call Ali tomorrow at 5 pm".']
+        warnings: ['No speech text received — speak or type a command.']
       };
     }
 
-    // Normalize common Indian/UK/US STT punctuation quirks ("5.30 p.m." -> "5:30 pm")
+    // Normalize common Indian/UK/US STT quirks ("5.30 p.m." -> "5:30 pm", "it’s" -> "it's")
     let work = rawTranscript
+      .replace(/[’‘]/g, "'")
       .replace(/\b([ap])\.\s*m\.?/gi, (_, ap) => `${ap.toLowerCase()}m`)
       .replace(/\b(\d{1,2})\.(\d{2})\s*(am|pm)\b/gi, '$1:$2 $3')
       .replace(/[!?]+$/g, '')
       .replace(/\.+$/g, '')
       .trim();
 
-    let priority = 'Medium';
-    let recurrence = { freq: 'none', interval: 1, byDay: [] };
-    let time = null;
-    let dateObj = null;
-    let explicitDateFound = false;
+    const originalNorm = work;
+
+    // Detect Intent BEFORE stripping phrases
+    const explicitProjectIntent =
+      /\b(?:shoot\s+project|new\s+project|reel\s+project|video\s+project|project\s+(?:for|about|called|named)|(?:create|make|add|start|build|open)\s+(?:me\s+)?(?:a\s+|an\s+|new\s+)*(?:shoot\s+)?project|(?:create|make|add|book)\s+(?:me\s+)?(?:a\s+|an\s+|new\s+)*shoot\s+for)\b/i.test(originalNorm) ||
+      (/\breels?\b/i.test(originalNorm) && /\b(?:status|rate|per\s+reel|deadline|project|total\s+reels|reels?\s+(?:are|is|count)|number\s+of\s+reels)\b/i.test(originalNorm) && !/\b(?:schedule\s+(?:a\s+)?(?:block|call|slot|meeting)|from\s+\d+\s*(?:am|pm)?\s+to\s+\d+)\b/i.test(originalNorm));
+
+    const explicitScheduleIntent = !explicitProjectIntent && (
+      /\b(?:schedule|calendar|time\s*block|schedule\s+block|block\s+(?:for|from|at)|slot\s+for|client\s+call|feedback\s+call|meeting\s+(?:with|at|on|for)|sync\s+(?:with|at|on|call)|editing\s+(?:block|slot|session|sprint)|color\s+grade|colour\s+grade|shoot\s+with)\b/i.test(originalNorm) ||
+      /\bfrom\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+(?:to|till|until|-|–)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i.test(originalNorm) ||
+      new RegExp(`\\bfor\\s+(?:${NUM_TOKEN_ALT}|half\\s+an?)\\s*(?:hours?|hrs?|minutes?|mins?)\\b`, 'i').test(originalNorm)
+    );
+
+    const detectedCategory = detectScheduleCategory(originalNorm);
 
     const removeMatch = (re) => {
       const m = work.match(re);
@@ -179,7 +351,15 @@
       return null;
     };
 
-    // 1. Priority
+    // 1. Extract explicit trailing notes clause ("notes confirm music track")
+    let notes = '';
+    const notesMatch = removeMatch(/[,.;]?\s*\b(?:with\s+)?(?:notes?|remarks?|memo|details?)\s*(?:is|are|:|-)?\s+(.+)$/i);
+    if (notesMatch && notesMatch[1]) {
+      notes = capitalizeFirst(clampText(notesMatch[1], MAX_NOTES_LEN));
+    }
+
+    // 2. Extract priority
+    let priority = 'Medium';
     if (removeMatch(/\b(?:urgent|urgently|asap|critical|p0|p1)\b/i)) {
       priority = 'Urgent';
     } else if (removeMatch(/\b(?:high\s+priority|top\s+priority|important|priority\s+high)\b/i)) {
@@ -190,16 +370,15 @@
       priority = 'Medium';
     }
 
-    // 2. Recurrence
+    // 3. Extract recurrence
+    let recurrence = { freq: 'none', interval: 1, byDay: [] };
     const dayAlt = 'sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sun|mon|tues?|weds?|thurs?|fri|sat';
     const everyDaysRe = new RegExp(`\\bevery\\s+((?:${dayAlt})(?:\\s*(?:,|and|&)\\s*(?:${dayAlt}))*)\\b`, 'i');
     const everyDaysMatch = removeMatch(everyDaysRe);
     if (everyDaysMatch) {
       const tokens = everyDaysMatch[1].toLowerCase().match(new RegExp(`\\b(?:${dayAlt})\\b`, 'g')) || [];
       const codes = [...new Set(tokens.map(t => DAY_CODES[DAY_WORD_TO_INDEX[t]]).filter(Boolean))];
-      if (codes.length) {
-        recurrence = { freq: 'weekly', interval: 1, byDay: codes };
-      }
+      if (codes.length) recurrence = { freq: 'weekly', interval: 1, byDay: codes };
     } else if (removeMatch(/\b(?:every\s+weekdays?|on\s+weekdays?|weekdays)\b/i)) {
       recurrence = { freq: 'weekly', interval: 1, byDay: ['MO', 'TU', 'WE', 'TH', 'FR'] };
     } else if (removeMatch(/\b(?:every\s+weekends?|on\s+weekends?|weekends)\b/i)) {
@@ -212,118 +391,203 @@
       recurrence = { freq: 'monthly', interval: 1, byDay: [] };
     }
 
-    // 3. Time
-    const tAtAmPm = removeMatch(/\b(?:at\s+|around\s+|by\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
-    if (tAtAmPm) {
-      time = to24h(tAtAmPm[1], tAtAmPm[2], tAtAmPm[3]);
-    } else {
-      const t24 = removeMatch(/\b(?:at\s+|around\s+|by\s+)?([01]?\d|2[0-3]):([0-5]\d)\b/i);
-      if (t24) {
-        time = to24h(t24[1], t24[2], null);
-      } else if (removeMatch(/\b(?:at\s+)?(?:noon|midday)\b/i)) {
-        time = '12:00';
-      } else if (removeMatch(/\b(?:at\s+)?midnight\b/i)) {
-        time = '00:00';
-      } else if (removeMatch(/\b(?:in\s+the\s+|this\s+)?morning\b/i)) {
-        time = '09:00';
-      } else if (removeMatch(/\b(?:in\s+the\s+|this\s+)?afternoon\b/i)) {
-        time = '14:00';
-      } else if (removeMatch(/\b(?:in\s+the\s+|this\s+)?evening\b/i)) {
-        time = '18:00';
-      } else if (removeMatch(/\btonight\b/i)) {
-        time = '20:00';
-        dateObj = addDaysDate(ref, 0);
-        explicitDateFound = true;
-      } else if (removeMatch(/\b(?:at\s+)?night\b/i)) {
-        time = '20:00';
+    // 4. Extract project status (and strip vague "keep the status like that")
+    let status = 'Not Started';
+    if (removeMatch(/\b(?:and\s+)?(?:keep|leave|set)\s+(?:the\s+)?status\s+(?:like\s+that|as\s+it\s+is|the\s+same|same|default|normal|open|unchanged)\b/i)) {
+      status = 'Not Started';
+    } else if (removeMatch(/\b(?:status\s*(?:is|to|as|:)?\s*)?(?:delivered|sent\s+to\s+client)\b/i)) {
+      status = 'Delivered';
+    } else if (removeMatch(/\b(?:status\s*(?:is|to|as|:)?\s*)?(?:under\s+review|in\s+review|for\s+review|client\s+review)\b/i)) {
+      status = 'Under Review';
+    } else if (removeMatch(/\b(?:status\s*(?:is|to|as|:)?\s*)?(?:in\s+progress|ongoing|working\s+on\s+it)\b/i)) {
+      status = 'In Progress';
+    } else if (removeMatch(/\bstatus\s*(?:is|to|as|:)?\s*(?:completed|finished|done)\b/i)) {
+      status = 'Completed';
+    } else if (removeMatch(/\b(?:status\s*(?:is|to|as|:)?\s*)?(?:not\s+started|pending|queued|upcoming)\b/i)) {
+      status = 'Not Started';
+    }
+
+    // 5. Extract completedReels & totalReels (including ranges like "four or five")
+    let totalReels = null;
+    let completedReels = 0;
+
+    let compMatch =
+      removeMatch(new RegExp(`\\b(${NUM_TOKEN_ALT})\\s+reels?\\s+(?:are\\s+|is\\s+)?(?:already\\s+)?(?:done|completed|finished|edited)\\b`, 'i')) ||
+      removeMatch(new RegExp(`\\b(?:already\\s+)?(?:completed|finished|done)\\s+(${NUM_TOKEN_ALT})\\s+reels?\\b`, 'i'));
+    if (!compMatch && (explicitProjectIntent || /\breels?\b/i.test(originalNorm))) {
+      compMatch =
+        removeMatch(new RegExp(`(?:^|[,;])\\s*(${NUM_TOKEN_ALT})\\s+(?:of\\s+them\\s+)?(?:are\\s+|is\\s+)?(?:already\\s+)?(?:done|completed|finished|edited)\\b`, 'i')) ||
+        removeMatch(new RegExp(`\\b(${NUM_TOKEN_ALT})\\s+(?:of\\s+them|are|is|already)\\s+(?:already\\s+)?(?:done|completed|finished|edited)\\b`, 'i'));
+    }
+    if (compMatch) {
+      const n = parseSpokenNumber(compMatch[1]);
+      if (n !== null && n >= 0) completedReels = Math.round(n);
+    }
+
+    const reelRangeRe1 = new RegExp(`\\b(?:and\\s+)?(?:the\\s+)?(?:number\\s+of\\s+|total\\s+)?reels?\\s+(?:are|is|count\\s+is|count|:|-)?\\s*(${NUM_TOKEN_ALT})\\s*(?:or|to|-|–)\\s*(${NUM_TOKEN_ALT})\\b`, 'i');
+    const reelRangeRe2 = new RegExp(`\\b(${NUM_TOKEN_ALT})\\s*(?:or|to|-|–)\\s*(${NUM_TOKEN_ALT})\\s+(?:vertical\\s+|campaign\\s+|product\\s+|food\\s+|edit\\s+)?reels?\\b`, 'i');
+    const rangeMatch = removeMatch(reelRangeRe1) || removeMatch(reelRangeRe2);
+    if (rangeMatch) {
+      const a = parseSpokenNumber(rangeMatch[1]);
+      const b = parseSpokenNumber(rangeMatch[2]);
+      if (a !== null && b !== null) {
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        totalReels = Math.max(1, Math.min(200, Math.round(hi)));
+        warnings.push(`Heard range ${lo}–${hi} reels — set to ${totalReels}, adjust if needed.`);
       }
     }
 
-    // 4. Date
+    if (totalReels === null) {
+      const singleRe1 = new RegExp(`\\b(?:and\\s+)?(?:the\\s+)?(?:number\\s+of\\s+|total\\s+)?reels?(?:\\s*(?:are|is|count\\s+is|count|:|-|=)\\s*|\\s+)(${NUM_TOKEN_ALT})\\b`, 'i');
+      const singleRe2 = new RegExp(`\\b(${NUM_TOKEN_ALT})\\s+(?:vertical\\s+|campaign\\s+|product\\s+|food\\s+|edit\\s+|total\\s+)?reels?\\b`, 'i');
+      const singleMatch = removeMatch(singleRe1) || (explicitProjectIntent ? removeMatch(singleRe2) : null);
+      if (singleMatch) {
+        const n = parseSpokenNumber(singleMatch[1]);
+        if (n !== null && n >= 1) totalReels = Math.min(200, Math.round(n));
+      }
+    }
+
+    if (totalReels !== null && completedReels > totalReels) {
+      totalReels = completedReels;
+    }
+
+    // 6. Extract rate per reel ("rate 4000", "at 3.5k per reel", "₹3500 per reel")
+    let ratePerReel = defaultRate;
+    const rateMatch =
+      removeMatch(/\b(?:rate|price|charge|fee|budget)\s*(?:per\s+reel)?\s*(?:is|of|at|:|-)?\s*(?:₹|rs\.?|inr|\$|usd|€|£)?\s*(\d+(?:\.\d+)?k?)\s*(?:per\s+reel|a\s+reel|each)?\b/i) ||
+      removeMatch(/\b(?:at\s+)?(?:₹|rs\.?|inr|\$|usd|€|£)?\s*(\d+(?:\.\d+)?k?)\s+(?:per|a|each)\s+reel\b/i);
+    if (rateMatch) {
+      const rVal = parseSpokenNumber(rateMatch[1]);
+      if (rVal !== null && rVal >= 0) ratePerReel = rVal;
+    }
+
+    // 7. Extract time range ("from 2 pm to 4 pm", "from 2 to 4 pm") OR time + duration
+    let time = null;
+    let durationMins = explicitScheduleIntent ? 60 : 30;
+    const rangeTimeMatch = removeMatch(/\b(?:from\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s+(?:to|till|until|-|–)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+    if (rangeTimeMatch) {
+      const endMer = rangeTimeMatch[6];
+      const startMer = rangeTimeMatch[3] || endMer;
+      const st = to24h(rangeTimeMatch[1], rangeTimeMatch[2], startMer);
+      const en = to24h(rangeTimeMatch[4], rangeTimeMatch[5], endMer);
+      if (st && en) {
+        time = st;
+        const diff = timeToMinutes(en) - timeToMinutes(st);
+        if (diff >= 15) durationMins = Math.min(480, diff);
+      }
+    }
+
+    // Explicit duration ("for 2 hours", "for 45 minutes", "for half an hour")
+    if (removeMatch(/\bfor\s+(?:half\s+an?\s+hour|half\s+hour)\b/i)) {
+      durationMins = 30;
+    } else if (removeMatch(/\bfor\s+(?:an?\s+hour\s+and\s+a?\s*half|1\.5\s*(?:hours?|hrs?))\b/i)) {
+      durationMins = 90;
+    } else {
+      const durMatch = removeMatch(new RegExp(`\\bfor\\s+(${NUM_TOKEN_ALT}|\\d+\\.\\d+)\\s*(hours?|hrs?|minutes?|mins?)\\b`, 'i'));
+      if (durMatch) {
+        const val = parseSpokenNumber(durMatch[1]);
+        const isHr = /^h/i.test(durMatch[2]);
+        if (val !== null && val > 0) {
+          durationMins = Math.max(15, Math.min(480, Math.round(isHr ? val * 60 : val)));
+        }
+      }
+    }
+
+    // Single start time
+    let explicitDateFound = false;
+    let dateObj = null;
+    if (!time) {
+      const tAtAmPm = removeMatch(/\b(?:at\s+|around\s+|by\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+      if (tAtAmPm) {
+        time = to24h(tAtAmPm[1], tAtAmPm[2], tAtAmPm[3]);
+      } else {
+        const t24 = removeMatch(/\b(?:at\s+|around\s+|by\s+)?([01]?\d|2[0-3]):([0-5]\d)\b/i);
+        if (t24) time = to24h(t24[1], t24[2], null);
+        else if (removeMatch(/\b(?:at\s+)?(?:noon|midday)\b/i)) time = '12:00';
+        else if (removeMatch(/\b(?:at\s+)?midnight\b/i)) time = '00:00';
+        else if (removeMatch(/\b(?:in\s+the\s+|this\s+)?morning\b/i)) time = '09:00';
+        else if (removeMatch(/\b(?:in\s+the\s+|this\s+)?afternoon\b/i)) time = '14:00';
+        else if (removeMatch(/\b(?:in\s+the\s+|this\s+)?evening\b/i)) time = '18:00';
+        else if (removeMatch(/\btonight\b/i)) {
+          time = '20:00';
+          dateObj = addDaysDate(ref, 0);
+          explicitDateFound = true;
+        } else if (removeMatch(/\b(?:at\s+)?night\b/i)) {
+          time = '20:00';
+        }
+      }
+    }
+
+    // 8. Extract date (supports "it's for tomorrow", "deadline is Friday", "due 5 Jan", etc.)
     const monthAlt = 'january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec';
-    const isoMatch = !explicitDateFound && removeMatch(/\b(?:on\s+)?(\d{4}-\d{2}-\d{2})\b/i);
+    const dateLead = '(?:(?:and\\s+)?(?:it\'?s\\s+|deadline\\s+(?:is\\s+|on\\s+)?|due\\s+(?:date\\s+(?:is\\s+)?)?|for\\s+|on\\s+|by\\s+))?';
+
+    const isoMatch = !explicitDateFound && removeMatch(new RegExp(`${dateLead}\\b(\\d{4}-\\d{2}-\\d{2})\\b`, 'i'));
     if (isoMatch && isValidISODate(isoMatch[1])) {
       dateObj = parseISODateLocal(isoMatch[1]);
       explicitDateFound = true;
     }
-
-    if (!explicitDateFound && removeMatch(/\bday\s+after\s+tomorrow\b/i)) {
-      dateObj = addDaysDate(ref, 2);
-      explicitDateFound = true;
+    if (!explicitDateFound && removeMatch(new RegExp(`${dateLead}\\bday\\s+after\\s+tomorrow\\b`, 'i'))) {
+      dateObj = addDaysDate(ref, 2); explicitDateFound = true;
     }
-    if (!explicitDateFound && removeMatch(/\btomorrow\b/i)) {
-      dateObj = addDaysDate(ref, 1);
-      explicitDateFound = true;
+    if (!explicitDateFound && removeMatch(new RegExp(`${dateLead}\\btomorrow\\b`, 'i'))) {
+      dateObj = addDaysDate(ref, 1); explicitDateFound = true;
     }
-    if (!explicitDateFound && removeMatch(/\btoday\b/i)) {
-      dateObj = addDaysDate(ref, 0);
-      explicitDateFound = true;
+    if (!explicitDateFound && removeMatch(new RegExp(`${dateLead}\\btoday\\b`, 'i'))) {
+      dateObj = addDaysDate(ref, 0); explicitDateFound = true;
     }
-
-    const inDaysMatch = !explicitDateFound && removeMatch(/\bin\s+(\d+)\s+(day|days|week|weeks)\b/i);
+    const inDaysMatch = !explicitDateFound && removeMatch(new RegExp(`${dateLead}\\bin\\s+(${NUM_TOKEN_ALT})\\s+(day|days|week|weeks)\\b`, 'i'));
     if (inDaysMatch) {
-      const count = Math.min(365, Math.max(1, Number(inDaysMatch[1]) || 1));
+      const count = Math.min(365, Math.max(1, parseSpokenNumber(inDaysMatch[1]) || 1));
       const mult = inDaysMatch[2].toLowerCase().startsWith('week') ? 7 : 1;
-      dateObj = addDaysDate(ref, count * mult);
-      explicitDateFound = true;
+      dateObj = addDaysDate(ref, count * mult); explicitDateFound = true;
     }
-
-    const dMonthDay = !explicitDateFound && removeMatch(new RegExp(`\\b(?:on\\s+)?(${monthAlt})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(\\d{4}))?\\b`, 'i'));
+    const dMonthDay = !explicitDateFound && removeMatch(new RegExp(`${dateLead}\\b(${monthAlt})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(\\d{4}))?\\b`, 'i'));
     if (dMonthDay) {
       const mo = MONTH_WORD_TO_INDEX[dMonthDay[1].toLowerCase()];
       const dy = Number(dMonthDay[2]);
-      let yr = dMonthDay[3] ? Number(dMonthDay[3]) : ref.getFullYear();
-      const candidate = new Date(yr, mo, dy);
-      if (candidate.getMonth() === mo && candidate.getDate() === dy) {
-        if (!dMonthDay[3] && candidate < addDaysDate(ref, 0)) candidate.setFullYear(yr + 1);
-        dateObj = candidate;
-        explicitDateFound = true;
+      const yr = dMonthDay[3] ? Number(dMonthDay[3]) : ref.getFullYear();
+      const cand = new Date(yr, mo, dy);
+      if (cand.getMonth() === mo && cand.getDate() === dy) {
+        if (!dMonthDay[3] && cand < addDaysDate(ref, 0)) cand.setFullYear(yr + 1);
+        dateObj = cand; explicitDateFound = true;
       }
     }
-
-    const dDayMonth = !explicitDateFound && removeMatch(new RegExp(`\\b(?:on\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthAlt})(?:,?\\s*(\\d{4}))?\\b`, 'i'));
+    const dDayMonth = !explicitDateFound && removeMatch(new RegExp(`${dateLead}\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthAlt})(?:,?\\s*(\\d{4}))?\\b`, 'i'));
     if (dDayMonth) {
       const dy = Number(dDayMonth[1]);
       const mo = MONTH_WORD_TO_INDEX[dDayMonth[2].toLowerCase()];
-      let yr = dDayMonth[3] ? Number(dDayMonth[3]) : ref.getFullYear();
-      const candidate = new Date(yr, mo, dy);
-      if (candidate.getMonth() === mo && candidate.getDate() === dy) {
-        if (!dDayMonth[3] && candidate < addDaysDate(ref, 0)) candidate.setFullYear(yr + 1);
-        dateObj = candidate;
-        explicitDateFound = true;
+      const yr = dDayMonth[3] ? Number(dDayMonth[3]) : ref.getFullYear();
+      const cand = new Date(yr, mo, dy);
+      if (cand.getMonth() === mo && cand.getDate() === dy) {
+        if (!dDayMonth[3] && cand < addDaysDate(ref, 0)) cand.setFullYear(yr + 1);
+        dateObj = cand; explicitDateFound = true;
       }
     }
-
-    const slashMatch = !explicitDateFound && removeMatch(/\b(?:on\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+    const slashMatch = !explicitDateFound && removeMatch(new RegExp(`${dateLead}\\b(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?\\b`, 'i'));
     if (slashMatch) {
-      // Assume DD/MM for en-IN / global convention
       const dy = Number(slashMatch[1]);
       const mo = Number(slashMatch[2]) - 1;
       let yr = slashMatch[3] ? Number(slashMatch[3]) : ref.getFullYear();
       if (yr < 100) yr += 2000;
-      const candidate = new Date(yr, mo, dy);
-      if (mo >= 0 && mo <= 11 && candidate.getMonth() === mo && candidate.getDate() === dy) {
-        if (!slashMatch[3] && candidate < addDaysDate(ref, 0)) candidate.setFullYear(yr + 1);
-        dateObj = candidate;
-        explicitDateFound = true;
+      const cand = new Date(yr, mo, dy);
+      if (mo >= 0 && mo <= 11 && cand.getMonth() === mo && cand.getDate() === dy) {
+        if (!slashMatch[3] && cand < addDaysDate(ref, 0)) cand.setFullYear(yr + 1);
+        dateObj = cand; explicitDateFound = true;
       }
     }
-
-    const nextDayRe = new RegExp(`\\b(?:(next|this|on)\\s+)?(sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\\b`, 'i');
+    const nextDayRe = new RegExp(`${dateLead}\\b(?:(next|this)\\s+)?(sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\\b`, 'i');
     const nextDayMatch = !explicitDateFound && removeMatch(nextDayRe);
     if (nextDayMatch) {
       const mod = (nextDayMatch[1] || '').toLowerCase();
       const targetIdx = DAY_WORD_TO_INDEX[nextDayMatch[2].toLowerCase()];
       let diff = (targetIdx - ref.getDay() + 7) % 7;
       if (mod === 'next') diff = diff === 0 ? 7 : diff;
-      else if (diff === 0 && time && timeToMinutes(time) <= ref.getHours() * 60 + ref.getMinutes()) {
-        diff = 7;
-      }
-      dateObj = addDaysDate(ref, diff);
-      explicitDateFound = true;
+      else if (diff === 0 && time && timeToMinutes(time) <= ref.getHours() * 60 + ref.getMinutes()) diff = 7;
+      dateObj = addDaysDate(ref, diff); explicitDateFound = true;
     }
 
-    // If weekly recurrence has byDay and no explicit date, pick earliest matching day >= today
     if (!explicitDateFound && recurrence.freq === 'weekly' && recurrence.byDay.length) {
       const refMins = ref.getHours() * 60 + ref.getMinutes();
       let bestOffset = 7;
@@ -333,53 +597,146 @@
         if (diff === 0 && time && timeToMinutes(time) <= refMins) diff = 7;
         if (diff < bestOffset) bestOffset = diff;
       });
-      dateObj = addDaysDate(ref, bestOffset);
-      explicitDateFound = true;
+      dateObj = addDaysDate(ref, bestOffset); explicitDateFound = true;
     }
-
     if (!explicitDateFound) {
       dateObj = addDaysDate(ref, 0);
-      if (time) {
-        const nowMins = ref.getHours() * 60 + ref.getMinutes();
-        if (timeToMinutes(time) <= nowMins) {
-          dateObj = addDaysDate(ref, 1);
-          warnings.push('That time has passed today — defaulted to tomorrow.');
+      if (time && !explicitProjectIntent && timeToMinutes(time) <= ref.getHours() * 60 + ref.getMinutes()) {
+        dateObj = addDaysDate(ref, 1);
+        warnings.push('That time has passed today — defaulted to tomorrow.');
+      }
+    }
+
+    // 9. Extract Company / Client
+    let company = '';
+    // First check exact match against user's existing saved companies
+    for (const kc of knownCompanies) {
+      const re = new RegExp(`\\b(?:for|with|client|company|brand|from)?\\s*(${escapeRegex(kc)})\\b`, 'i');
+      if (re.test(work) && (explicitProjectIntent || explicitScheduleIntent || /\b(?:for|with|client|company|brand)\s+/i.test(work.match(re)[0]))) {
+        const matchedStr = work.match(re)[0];
+        if (!/^remind\s+me\s+to\s+call/i.test(originalNorm) || /\b(?:for|with|client|company)\b/i.test(matchedStr)) {
+          work = work.replace(re, ' ').replace(/\s+/g, ' ').trim();
+          company = kc;
+          break;
         }
       }
     }
 
-    // 5. Clean leading filler commands & dangling connectors
-    let title = work
-      .replace(/^(?:please|hey|ok|okay|yo|can you|could you)\s+/i, '')
-      .replace(/^(?:remind\s+me\s+to|remind\s+me\s+about|remind\s+me|set\s+a?\s*reminder\s+(?:to|for)|add\s+a?\s*(?:task|reminder|event|block)\s+(?:to|for)|create\s+a?\s*(?:task|reminder|event|block)\s+(?:to|for)|schedule\s+a?|book\s+a?|add|todo|to\s+do)\s+/i, '')
-      .replace(/^(?:on|at|by|for|to|of|the)\s+/i, '')
-      .replace(/\s+(?:on|at|by|for|every|the|with|and|,|-|:)$/i, '')
-      .replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '')
+    // Otherwise extract explicit client/company phrase ("for Abel", "client is Nike", "with Kora Apparel")
+    const consumeLeadingCompanyMatch = (re) => {
+      const m = work.match(re);
+      if (!m) return '';
+      const rawTail = m[2] || m[1] || '';
+      const headWord = rawTail.trim().split(/\s+/)[0].replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '').toLowerCase();
+      if (re.source.includes('client|company|brand') && CLIENT_EVENT_HEADS.has(headWord)) return '';
+      const parsed = extractCompanyTokens(rawTail);
+      if (!parsed.company || parsed.consumedCount === 0) return '';
+      const lead = m[1] || '';
+      const tailTokens = rawTail.trim().split(/\s+/).slice(0, parsed.consumedCount);
+      const exactRemove = new RegExp(`\\b${escapeRegex(lead)}${tailTokens.map(escapeRegex).join('\\s+')}\\b`, 'i');
+      work = work.replace(exactRemove, ' ').replace(/\s+/g, ' ').trim();
+      return parsed.company;
+    };
+
+    if (!company) {
+      company = consumeLeadingCompanyMatch(/\b((?:client|company|brand)\s+(?:name\s+)?(?:is\s+|:\s*)?)([A-Za-z][A-Za-z0-9&'.-]*(?:\s+[A-Za-z][A-Za-z0-9&'.-]*){0,2})/i);
+    }
+    if (!company) {
+      const stopAhead = '(?=\\s*(?:,|\\.|\\band\\b|\\bit\'?s\\b|\\babout\\b|\\bregarding\\b|\\bcalled\\b|\\bnamed\\b|\\bto\\b|\\bon\\b|\\bat\\b|\\bfrom\\b|\\bfor\\b|\\bwith\\b|\\bdeadline\\b|\\bdue\\b|\\bstatus\\b|\\brate\\b|\\bnotes?\\b|\\breels?\\b|\\bevery\\b|$))';
+      const forRe = new RegExp(`\\b(for\\s+(?:the\\s+|client\\s+|company\\s+)?)([A-Za-z][A-Za-z0-9&'.-]*(?:\\s+[A-Za-z][A-Za-z0-9&'.-]*){0,2})${stopAhead}`, 'i');
+      if (explicitProjectIntent || explicitScheduleIntent || /\b(?:project|shoot|task|send|make|create|deliver|call)\b/i.test(originalNorm)) {
+        company = consumeLeadingCompanyMatch(forRe);
+      }
+    }
+    if (!company && explicitScheduleIntent) {
+      const stopAhead = '(?=\\s*(?:,|\\.|\\band\\b|\\bit\'?s\\b|\\babout\\b|\\bregarding\\b|\\bfrom\\b|\\bon\\b|\\bat\\b|\\bto\\b|\\bfor\\b|\\bnotes?\\b|\\bevery\\b|$))';
+      const withRe = new RegExp(`\\b(with\\s+)([A-Za-z][A-Za-z0-9&'.-]*(?:\\s+[A-Za-z][A-Za-z0-9&'.-]*){0,2})${stopAhead}`, 'i');
+      company = consumeLeadingCompanyMatch(withRe);
+    }
+
+    // 10. Extract "about <topic>" / "called <name>" / "named <name>"
+    let topic = '';
+    const aboutRe = /(?:,?\s*\band\b\s*)?\b(?:it'?s\s+|that'?s\s+)?(?:about|regarding|topic\s+is|theme\s+is|called|named|titled)\s+(?:a\s+|an\s+|the\s+)?([^,.]+?)(?=\s*(?:,|\band\s+(?:it'?s|that'?s|the|keep|leave|set|make|put|for|due|deadline|status|rate|reels?|notes?|priority|at|from|with)\b|\bfor\b|\bdeadline\b|\bstatus\b|\brate\b|\bnotes?\b|$))/i;
+    const aboutMatch = removeMatch(aboutRe);
+    if (aboutMatch && aboutMatch[1]) {
+      topic = aboutMatch[1]
+        .replace(/\b(?:shoot|project|video)\s*$/i, m => m)
+        .replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '')
+        .trim();
+    }
+
+    // 11. Strip conversational filler from remaining text to build clean short title
+    let cleaned = work
+      .replace(/,?\s*\band\s+(?:it'?s|that'?s|the|keep|leave|set|make|please)\b/gi, ' ')
+      .replace(/\b(?:it'?s\s+for|it'?s|that'?s|which\s+is|like\s+that|keep\s+it|keep\s+that|for\s+me|please|hey|hi|ok|okay|yo|actually|basically)\b/gi, ' ')
+      .replace(/\b(?:i\s+want(?:\s+you)?\s+to|could\s+you|can\s+you|would\s+you)\b/gi, ' ')
+      .replace(/\b(?:create\s+me|make\s+me|add\s+me|schedule\s+me|book\s+me|set\s+up)\b/gi, ' ')
+      .replace(/^(?:remind\s+me\s+to|remind\s+me\s+about|remind\s+me|set\s+a?\s*reminder\s+(?:to|for)|add\s+a?\s*(?:new\s+)?(?:task|reminder|event|block)\s*(?:to|for)?|create\s+a?\s*(?:new\s+)?(?:shoot\s+)?(?:project|task|reminder|event|block)\s*(?:to|for)?|make\s+a?\s*(?:new\s+)?(?:shoot\s+)?(?:project|task|reminder|event|block)\s*(?:to|for)?|schedule\s+(?:a\s+|an\s+)?(?:time\s*block|block|slot)?\s*(?:for|to)?|book\s+(?:a\s+|an\s+)?|add|create|make|todo|to\s+do)\s*/i, '')
+      .replace(/\b(?:shoot\s+project|new\s+project|project|time\s*block|schedule\s+block)\b/gi, ' ')
+      .replace(/\b(?:number\s+of|total\s+reels|reels\s+are|reels\s+is)\b/gi, ' ')
+      .replace(/\b(?:deadline|due\s+date|due)\b/gi, ' ')
+      .replace(/\s+(?:on|at|by|for|with|from|to|of|in|is|are|and|the|a|an|every|,|\.|:|-)+$/gi, '')
+      .replace(/^(?:on|at|by|for|with|from|to|of|in|is|are|and|the|a|an|every|,|\.|:|-)+\s+/gi, '')
+      .replace(/\s*,\s*/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
-    if (/^(?:(?:um+|uh+|er+|ah+|hmm+)(?:\s+|$))+$/i.test(title)) title = '';
+    if (/^(?:(?:um+|uh+|er+|ah+|hmm+)(?:\s+|$))+$/i.test(cleaned)) cleaned = '';
+    if (/^(?:and|for|with|to|a|an|the|it|is|are)$/i.test(cleaned)) cleaned = '';
 
-    if (title) {
-      title = title.charAt(0).toUpperCase() + title.slice(1);
-    }
-    title = clampText(title, MAX_TITLE_LEN);
+    // 12. Decide final target & compose clean human-readable fields
+    let target = explicitProjectIntent ? 'project' : explicitScheduleIntent ? 'schedule' : (time ? 'schedule' : 'task');
+    let title = '';
+    let projectName = '';
 
-    if (!title) {
-      warnings.push('Task title looks empty — please type or re-record before saving.');
-    }
-    if (!time) {
-      warnings.push('No time detected — pick a time or save as a task without a time slot.');
+    if (target === 'project') {
+      projectName = topic
+        ? formatProjectNameFromTopic(topic)
+        : (cleaned ? formatProjectNameFromTopic(cleaned) : 'Shoot Project');
+      title = clampText(projectName, MAX_TITLE_LEN);
+      if (totalReels === null) {
+        totalReels = 4;
+        warnings.push('No reel count detected — defaulted to 4 reels.');
+      }
+      if (!company) {
+        warnings.push('No client name detected — please fill in Company.');
+      }
+    } else if (target === 'schedule') {
+      const rawTitle = cleaned || defaultTitleForCategory(detectedCategory) || topic || '';
+      const formattedTitle = rawTitle.toLowerCase() === detectedCategory.toLowerCase()
+        ? detectedCategory
+        : capitalizeFirst(rawTitle);
+      title = clampText(formattedTitle, MAX_TITLE_LEN);
+      if (topic && !notes) notes = capitalizeFirst(clampText(topic, MAX_NOTES_LEN));
+      else if (topic && notes) notes = clampText(`${capitalizeFirst(topic)} · ${notes}`, MAX_NOTES_LEN);
+      if (!title) warnings.push('Task title looks empty — please edit before saving.');
+      if (!time) warnings.push('No time detected — pick a start time or switch to Task.');
+    } else {
+      const merged = [cleaned, topic].filter(Boolean).join(' — ');
+      title = clampText(capitalizeFirst(merged), MAX_TITLE_LEN);
+      if (!title) warnings.push('Task title looks empty — please type or re-record before saving.');
+      if (!time) warnings.push('No time detected — pick a time or save as a task without a time slot.');
     }
 
+    const isoDate = formatISODate(dateObj);
     return {
+      target,
       title,
-      date: formatISODate(dateObj),
+      projectName: target === 'project' ? title : title,
+      company: clampText(company, 80),
+      date: isoDate,
+      deadline: isoDate,
       time,
-      durationMins: time ? 30 : 30,
+      durationMins,
+      category: detectedCategory,
+      totalReels: totalReels !== null ? totalReels : 4,
+      completedReels,
+      status: normalizeProjectStatus(status),
+      ratePerReel,
+      autoCreateTasks: true,
       recurrence,
       priority,
-      target: time ? 'schedule' : 'task',
+      notes: clampText(notes, MAX_NOTES_LEN),
       rawTranscript,
       warnings
     };
@@ -387,21 +744,32 @@
 
   function sanitizeParsedTask(input) {
     const src = input && typeof input === 'object' ? input : {};
-    const title = clampText(src.title, MAX_TITLE_LEN);
-    const date = isValidISODate(src.date) ? src.date : formatISODate(new Date());
+    const title = clampText(src.title || src.projectName, MAX_TITLE_LEN);
+    const date = isValidISODate(src.date || src.deadline) ? (src.date || src.deadline) : formatISODate(new Date());
     const time = src.time && isValidTime24(src.time) ? src.time : null;
     const durationMins = Math.max(15, Math.min(480, Math.round(Number(src.durationMins) || 30)));
-    const recurrence = normalizeRecurrence(src.recurrence);
-    const priority = normalizePriority(src.priority);
-    const target = src.target === 'task' ? 'task' : (time ? 'schedule' : 'task');
+    const totalReels = Math.max(1, Math.min(200, Math.round(Number(src.totalReels) || 4)));
+    const completedReels = Math.max(0, Math.min(totalReels, Math.round(Number(src.completedReels) || 0)));
+    const ratePerReel = Math.max(0, Number(src.ratePerReel) || 0);
+    const target = src.target === 'project' ? 'project' : (src.target === 'task' ? 'task' : (time ? 'schedule' : 'task'));
     return {
+      target,
       title,
+      projectName: title,
+      company: clampText(src.company, 80),
       date,
+      deadline: date,
       time,
       durationMins,
-      recurrence,
-      priority,
-      target,
+      category: normalizeScheduleCategory(src.category),
+      totalReels,
+      completedReels,
+      status: normalizeProjectStatus(src.status),
+      ratePerReel,
+      autoCreateTasks: src.autoCreateTasks !== false,
+      recurrence: normalizeRecurrence(src.recurrence),
+      priority: normalizePriority(src.priority),
+      notes: clampText(src.notes, MAX_NOTES_LEN),
       rawTranscript: clampText(src.rawTranscript, MAX_TRANSCRIPT_LEN)
     };
   }
@@ -422,9 +790,7 @@
     const diffDays = Math.round((targetDt - startDt) / 86400000);
     if (diffDays <= 0) return false;
 
-    if (rec.freq === 'daily') {
-      return diffDays % rec.interval === 0;
-    }
+    if (rec.freq === 'daily') return diffDays % rec.interval === 0;
     if (rec.freq === 'weekly') {
       const code = DAY_CODES[targetDt.getDay()];
       const activeDays = rec.byDay.length ? rec.byDay : [DAY_CODES[startDt.getDay()]];
@@ -438,8 +804,7 @@
       const monthsApart = (targetDt.getFullYear() - startDt.getFullYear()) * 12 + (targetDt.getMonth() - startDt.getMonth());
       if (monthsApart <= 0 || monthsApart % rec.interval !== 0) return false;
       const lastDay = new Date(targetDt.getFullYear(), targetDt.getMonth() + 1, 0).getDate();
-      const expectedDay = Math.min(startDt.getDate(), lastDay);
-      return targetDt.getDate() === expectedDay;
+      return targetDt.getDate() === Math.min(startDt.getDate(), lastDay);
     }
     return false;
   }
@@ -453,8 +818,7 @@
       if (r.byDay.length === 5 && ['MO', 'TU', 'WE', 'TH', 'FR'].every(d => r.byDay.includes(d))) return 'Weekdays';
       if (r.byDay.length === 2 && r.byDay.includes('SA') && r.byDay.includes('SU')) return 'Weekends';
       if (r.byDay.length) {
-        const names = r.byDay.map(c => DAY_NAMES_FULL[DAY_CODES.indexOf(c)].slice(0, 3));
-        return `Every ${names.join(', ')}`;
+        return `Every ${r.byDay.map(c => DAY_NAMES_FULL[DAY_CODES.indexOf(c)].slice(0, 3)).join(', ')}`;
       }
       return r.interval === 1 ? 'Weekly' : `Every ${r.interval} weeks`;
     }
@@ -478,17 +842,13 @@
       .replace(/,/g, '\\,')
       .replace(/\r?\n/g, '\\n');
   }
-
-  function formatCompactDate(iso) {
-    return String(iso || '').replace(/-/g, '');
-  }
-
-  function formatCompactDateTime(iso, hhmm) {
-    return `${formatCompactDate(iso)}T${String(hhmm || '09:00').replace(':', '')}00`;
-  }
+  function formatCompactDate(iso) { return String(iso || '').replace(/-/g, ''); }
+  function formatCompactDateTime(iso, hhmm) { return `${formatCompactDate(iso)}T${String(hhmm || '09:00').replace(':', '')}00`; }
 
   function buildICSContent(task) {
     const clean = sanitizeParsedTask(task);
+    const summary = clean.company && clean.target === 'project' ? `${clean.company} — ${clean.title}` : (clean.title || 'Studio Task');
+    const descParts = [clean.company ? `Client: ${clean.company}` : '', `Priority: ${clean.priority}`, clean.notes || ''].filter(Boolean);
     const uidVal = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}@shadowedits.local`;
     const nowStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
     const lines = [
@@ -499,8 +859,8 @@
       'BEGIN:VEVENT',
       `UID:${uidVal}`,
       `DTSTAMP:${nowStamp}`,
-      `SUMMARY:${icsEscape(clean.title || 'Studio Task')}`,
-      `DESCRIPTION:${icsEscape(`Priority: ${clean.priority}`)}`
+      `SUMMARY:${icsEscape(summary)}`,
+      `DESCRIPTION:${icsEscape(descParts.join(' | '))}`
     ];
     if (clean.time) {
       const endHHMM = minutesToHHMM(timeToMinutes(clean.time) + clean.durationMins);
@@ -521,8 +881,9 @@
     const clean = sanitizeParsedTask(task);
     const params = new URLSearchParams();
     params.set('action', 'TEMPLATE');
-    params.set('text', clean.title || 'Studio Task');
-    params.set('details', `Created in SHADOW EDITS WORKFLOW · Priority: ${clean.priority}`);
+    params.set('text', clean.company && clean.target === 'project' ? `${clean.company} — ${clean.title}` : (clean.title || 'Studio Task'));
+    const descParts = ['Created in SHADOW EDITS WORKFLOW', clean.company ? `Client: ${clean.company}` : '', `Priority: ${clean.priority}`, clean.notes || ''].filter(Boolean);
+    params.set('details', descParts.join(' · '));
     if (clean.time) {
       const endHHMM = minutesToHHMM(timeToMinutes(clean.time) + clean.durationMins);
       params.set('dates', `${formatCompactDateTime(clean.date, clean.time)}/${formatCompactDateTime(clean.date, endHHMM)}`);
@@ -569,49 +930,21 @@
   function mapSpeechError(code) {
     switch (code) {
       case 'not-allowed':
-        return {
-          message: 'Microphone permission was denied. Enable it in your browser site settings, or type your task below.',
-          fallback: true,
-          denied: true
-        };
+        return { message: 'Microphone permission was denied. Enable it in your browser site settings, or type your command below.', fallback: true, denied: true };
       case 'service-not-allowed':
-        return {
-          message: 'Speech recognition service is unavailable or blocked (for example, an on-device language pack is missing). You can type your task below.',
-          fallback: true,
-          denied: false
-        };
+        return { message: 'Speech recognition service is unavailable or blocked (for example, an on-device language pack is missing). You can type your command below.', fallback: true, denied: false };
       case 'no-speech':
-        return {
-          message: 'No speech detected. Speak clearly near the mic and try again, or type your task below.',
-          fallback: true,
-          denied: false
-        };
+        return { message: 'No speech detected. Speak clearly near the mic and try again, or type your command below.', fallback: true, denied: false };
       case 'audio-capture':
-        return {
-          message: 'No microphone was found on this device. Connect a mic or type your task below.',
-          fallback: true,
-          denied: false
-        };
+        return { message: 'No microphone was found on this device. Connect a mic or type your command below.', fallback: true, denied: false };
       case 'network':
-        return {
-          message: 'Speech service network error. Check your connection, install the on-device model if supported, or type your task below.',
-          fallback: true,
-          denied: false
-        };
+        return { message: 'Speech service network error. Check your connection, install the on-device model if supported, or type your command below.', fallback: true, denied: false };
       case 'language-not-supported':
-        return {
-          message: 'Selected speech language is not supported by this browser. Try switching to English (US) or typing your task below.',
-          fallback: true,
-          denied: false
-        };
+        return { message: 'Selected speech language is not supported by this browser. Try switching to English (US) or typing your command below.', fallback: true, denied: false };
       case 'aborted':
         return { message: 'Listening stopped.', fallback: false, denied: false };
       default:
-        return {
-          message: 'Voice recognition hit an unexpected issue. Please retry or type your task below.',
-          fallback: true,
-          denied: false
-        };
+        return { message: 'Voice recognition hit an unexpected issue. Please retry or type your command below.', fallback: true, denied: false };
     }
   }
 
@@ -625,20 +958,26 @@
     };
   }
 
-  const VoiceScheduler = {
+  global.VoiceScheduler = {
     VOICE_CONSENT_KEY,
     VOICE_CONSENT_COPY,
     MAX_TRANSCRIPT_LEN,
     MAX_TITLE_LEN,
+    MAX_NOTES_LEN,
     DAY_CODES,
     DAY_NAMES_FULL,
     VALID_PRIORITIES,
     VALID_FREQS,
+    VALID_PROJECT_STATUSES,
+    VALID_SCHEDULE_CATS,
     stripControlChars,
     clampText,
     isValidISODate,
     isValidTime24,
+    parseSpokenNumber,
     normalizePriority,
+    normalizeProjectStatus,
+    normalizeScheduleCategory,
     normalizeRecurrence,
     parseVoiceCommand,
     sanitizeParsedTask,
@@ -654,6 +993,4 @@
     mapSpeechError,
     createRateLimiter
   };
-
-  global.VoiceScheduler = VoiceScheduler;
 })(typeof window !== 'undefined' ? window : globalThis);

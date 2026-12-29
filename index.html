@@ -2658,6 +2658,9 @@
                 <button onclick="reelViewMode='grid'; render();" class="px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ${reelViewMode === 'grid' ? 'bg-neon text-[var(--accent-ink)] font-bold' : 'text-ash hover:text-softwhite'}">Grid</button>
                 <button onclick="reelViewMode='table'; render();" class="px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ${reelViewMode === 'table' ? 'bg-neon text-[var(--accent-ink)] font-bold' : 'text-ash hover:text-softwhite'}">Table</button>
               </div>
+              <button onclick="openVoiceSchedulerModal()" aria-label="Voice create project or task" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-xs uppercase flex items-center gap-1.5 hover:border-neon/40">
+                <i data-lucide="mic" class="w-4 h-4 text-neon"></i> Voice
+              </button>
               <button onclick="openProjectModal()" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase flex items-center gap-1.5">
                 <i data-lucide="plus" class="w-4 h-4"></i> Add Project
               </button>
@@ -6059,7 +6062,7 @@
         voiceUI.recognition = null;
         updateHeaderVoiceButton(false);
         if (heard) {
-          voiceUI.draft = VoiceScheduler.parseVoiceCommand(heard, todayDate());
+          voiceUI.draft = VoiceScheduler.parseVoiceCommand(heard, todayDate(), getVoiceParseOptions());
         } else if (!voiceUI.errorMsg) {
           voiceUI.errorMsg = VoiceScheduler.mapSpeechError('no-speech').message;
           voiceUI.showFallback = true;
@@ -6093,19 +6096,26 @@
       box.textContent = text ? `“${text}”` : 'Listening for your command…';
     }
 
+    function getVoiceParseOptions() {
+      return {
+        knownCompanies: (state.companies || []).map(c => c.name).filter(Boolean),
+        defaultRate: Number(state.settings.defaultRate) || 3500
+      };
+    }
+
     function parseTypedVoiceCommand(e) {
       e.preventDefault();
       const inp = document.getElementById('voice-text-fallback-input');
       const raw = VoiceScheduler.clampText(inp ? inp.value : '', VoiceScheduler.MAX_TRANSCRIPT_LEN);
       if (!raw) {
-        voiceUI.errorMsg = 'Please type a command like "remind me to call Ali tomorrow at 5 pm".';
+        voiceUI.errorMsg = 'Please type a command like "Create a shoot project for Abel about food for tomorrow, 4 or 5 reels".';
         renderVoiceModalBody();
         return;
       }
       voiceUI.errorMsg = '';
       voiceUI.finalText = raw;
       voiceUI.interimText = '';
-      voiceUI.draft = VoiceScheduler.parseVoiceCommand(raw, todayDate());
+      voiceUI.draft = VoiceScheduler.parseVoiceCommand(raw, todayDate(), getVoiceParseOptions());
       renderVoiceModalBody();
     }
 
@@ -6122,6 +6132,16 @@
           voiceUI.draft.recurrence = { freq: value, interval: 1, byDay: [] };
         }
         renderVoiceModalBody();
+        return;
+      }
+      if (field === 'date' || field === 'deadline') {
+        voiceUI.draft.date = value;
+        voiceUI.draft.deadline = value;
+        return;
+      }
+      if (field === 'title' || field === 'projectName') {
+        voiceUI.draft.title = value;
+        voiceUI.draft.projectName = value;
         return;
       }
       voiceUI.draft[field] = value;
@@ -6141,13 +6161,57 @@
       if (!voiceUI.draft) return;
       const clean = VoiceScheduler.sanitizeParsedTask(voiceUI.draft);
       if (!clean.title) {
-        voiceUI.errorMsg = 'Please enter a task title before saving.';
+        voiceUI.errorMsg = clean.target === 'project' ? 'Please enter a project name before saving.' : 'Please enter a title before saving.';
+        renderVoiceModalBody();
+        return;
+      }
+      if (clean.target === 'project' && !clean.company) {
+        voiceUI.errorMsg = 'Please enter a client / company name for this shoot project.';
         renderVoiceModalBody();
         return;
       }
 
-      if (clean.target === 'schedule' && clean.time) {
+      let savedProjectId = null;
+      if (clean.target === 'project') {
+        ensureCompanyExists(clean.company);
+        const rate = Number(clean.ratePerReel) || Number(state.settings.defaultRate) || 3500;
+        const proj = {
+          id: uid('p'),
+          company: clean.company,
+          name: clean.title,
+          dateReceived: todayISO(),
+          deadline: clean.deadline,
+          totalReels: clean.totalReels,
+          completedReels: clean.completedReels,
+          status: clean.status,
+          ratePerReel: rate,
+          notes: clean.notes
+        };
+        state.projects.unshift(proj);
+        savedProjectId = proj.id;
+        if (clean.autoCreateTasks) {
+          const subs = Array.from({ length: clean.totalReels }, (_, i) => ({
+            id: uid('st'),
+            name: `Reel ${String(i + 1).padStart(2, '0')} — Edit Cut`,
+            assignedDate: proj.dateReceived,
+            deadline: proj.deadline,
+            priority: clean.priority,
+            status: i < clean.completedReels ? 'Completed' : 'To Do',
+            completedAt: i < clean.completedReels ? todayISO() : '',
+            source: 'voice',
+            notes: ''
+          }));
+          state.tasks.unshift({
+            id: uid('t'),
+            projectId: proj.id,
+            company: proj.company,
+            title: `${proj.company} — ${proj.name}`,
+            subtasks: subs
+          });
+        }
+      } else if (clean.target === 'schedule' && clean.time) {
         if (!Array.isArray(state.schedules)) state.schedules = [];
+        if (clean.company) ensureCompanyExists(clean.company);
         const endTime = minutesToHHMM(toMinutes(clean.time) + clean.durationMins);
         const block = {
           id: uid('sch'),
@@ -6155,10 +6219,10 @@
           startTime: clean.time,
           endTime,
           title: clean.title,
-          category: 'Admin',
-          company: '',
+          category: clean.category || 'Editing',
+          company: clean.company || '',
           projectId: null,
-          notes: clean.recurrence.freq !== 'none' ? `Repeats: ${VoiceScheduler.recurrenceLabel(clean.recurrence)}` : 'Voice scheduled',
+          notes: clean.notes || (clean.recurrence.freq !== 'none' ? `Repeats: ${VoiceScheduler.recurrenceLabel(clean.recurrence)}` : ''),
           priority: clean.priority,
           recurrence: clean.recurrence,
           excludedDates: [],
@@ -6169,6 +6233,7 @@
         selectedCalDate = clean.date;
         calDate = isoToLocalDate(clean.date);
       } else {
+        if (clean.company) ensureCompanyExists(clean.company);
         let group = state.tasks.find(t => t.id === 't_voice_reminders' || t.title === 'Voice Reminders');
         if (!group) {
           group = { id: 't_voice_reminders', projectId: null, company: 'STUDIO', title: 'Voice Reminders', subtasks: [] };
@@ -6185,19 +6250,20 @@
           completedAt: '',
           recurrence: clean.recurrence,
           source: 'voice',
-          notes: clean.time ? `Scheduled for ${formatTime12h(clean.time)}` : ''
+          notes: [clean.company ? `Client: ${clean.company}` : '', clean.time ? `Scheduled for ${formatTime12h(clean.time)}` : '', clean.notes].filter(Boolean).join(' · ')
         });
       }
 
       saveState();
-      voiceUI.lastSavedTask = clean;
+      voiceUI.lastSavedTask = { ...clean, savedProjectId };
       voiceUI.draft = null;
       voiceUI.finalText = '';
       voiceUI.interimText = '';
       voiceUI.errorMsg = '';
       render();
       renderVoiceModalBody();
-      toast(`Saved "${clean.title}" (${clean.target === 'schedule' ? 'Schedule' : 'Tasks'})`);
+      const targetLabel = clean.target === 'project' ? 'Reel Tracker' : clean.target === 'schedule' ? 'Schedule' : 'Tasks';
+      toast(`Saved "${clean.company && clean.target === 'project' ? `${clean.company} — ${clean.title}` : clean.title}" to ${targetLabel}`);
     }
 
     function downloadScheduleBlockICS(blockId, dateISO) {
@@ -6271,14 +6337,17 @@
           ${saved ? `
             <div class="p-4 rounded-2xl bg-neon/[0.07] border border-neon/35 space-y-3">
               <div class="flex items-center justify-between gap-2">
-                <div class="font-mono text-[10px] uppercase tracking-widest text-neon">Saved — Review Calendar Export</div>
-                <span class="font-mono text-[10px] text-softwhite">${esc(saved.target === 'schedule' ? 'Schedule Block' : 'Task Manager')}</span>
+                <div class="font-mono text-[10px] uppercase tracking-widest text-neon">Saved to ${esc(saved.target === 'project' ? 'Reel Tracker' : saved.target === 'schedule' ? 'Schedule' : 'Task Manager')}</div>
+                <span class="font-mono text-[10px] text-softwhite">${esc(saved.target === 'project' ? `${saved.totalReels} reels · ${saved.status}` : saved.priority)}</span>
               </div>
-              <div class="text-sm font-semibold text-softwhite">${esc(saved.title)}</div>
-              <div class="font-mono text-[11px] text-ash">${esc(saved.date)}${saved.time ? ` · ${formatTime12h(saved.time)}` : ''}${saved.recurrence.freq !== 'none' ? ` · ↻ ${esc(VoiceScheduler.recurrenceLabel(saved.recurrence))}` : ''} · ${esc(saved.priority)}</div>
+              <div class="text-sm font-semibold text-softwhite">${esc(saved.company && saved.target === 'project' ? `${saved.company} — ${saved.title}` : saved.title)}</div>
+              <div class="font-mono text-[11px] text-ash">
+                ${saved.company && saved.target !== 'project' ? `${esc(saved.company)} · ` : ''}${esc(saved.date)}${saved.time ? ` · ${formatTime12h(saved.time)}` : ''}${saved.target === 'schedule' ? ` (${formatDuration(saved.durationMins)})` : ''}${saved.target !== 'project' && saved.recurrence.freq !== 'none' ? ` · ${esc(VoiceScheduler.recurrenceLabel(saved.recurrence))}` : ''}${saved.target === 'project' && saved.ratePerReel ? ` · ${money(saved.ratePerReel)}/reel` : ''}
+              </div>
               <div class="flex flex-wrap gap-2 pt-1">
+                ${saved.savedProjectId ? `<button type="button" onclick="closeModal(); navigate('reels'); openProjectDrawer('${saved.savedProjectId}');" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="folder-open" class="w-3.5 h-3.5 text-neon"></i> Open Project</button>` : ''}
                 <button type="button" onclick="downloadLastVoiceICS()" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="calendar-plus" class="w-3.5 h-3.5 text-neon"></i> Download .ics</button>
-                <a href="${esc(VoiceScheduler.buildGoogleCalendarUrl(saved))}" target="_blank" rel="noopener noreferrer" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="external-link" class="w-3.5 h-3.5 text-neon"></i> Add to Google Calendar</a>
+                <a href="${esc(VoiceScheduler.buildGoogleCalendarUrl(saved))}" target="_blank" rel="noopener noreferrer" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="external-link" class="w-3.5 h-3.5 text-neon"></i> Google Calendar</a>
                 <button type="button" onclick="voiceUI.lastSavedTask=null; renderVoiceModalBody();" class="btn-neon px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ml-auto">Add Another</button>
               </div>
             </div>
@@ -6286,7 +6355,7 @@
             <!-- Mandatory Confirmation Card (Never auto-saves) -->
             <form onsubmit="confirmSaveVoiceDraft(event)" class="p-4 rounded-2xl bg-obsidian border border-neon/35 space-y-3.5">
               <div class="flex items-center justify-between gap-2">
-                <span class="font-mono text-[10px] uppercase tracking-widest text-neon">Confirm Before Saving</span>
+                <span class="font-mono text-[10px] uppercase tracking-widest text-neon">Extracted Fields — Confirm Before Saving</span>
                 <button type="button" onclick="voiceUI.draft=null; voiceUI.errorMsg=''; renderVoiceModalBody();" class="font-mono text-[10px] uppercase text-muted hover:text-softwhite">Discard</button>
               </div>
 
@@ -6302,61 +6371,131 @@
               ` : ''}
 
               <div>
-                <label class="studio-label" for="voice-confirm-title">Task Title</label>
-                <input id="voice-confirm-title" data-autofocus required maxlength="200" value="${esc(d.title)}" oninput="setVoiceDraftField('title', this.value)" class="studio-input" placeholder="e.g. Call Ali" />
+                <label class="studio-label" for="voice-confirm-target">Detected Type / Save To</label>
+                <select id="voice-confirm-target" onchange="setVoiceDraftField('target', this.value)" class="studio-input font-mono text-xs text-neon border-neon/35 bg-neon/[0.06]">
+                  <option class="bg-obsidian text-softwhite" value="project" ${d.target === 'project' ? 'selected' : ''}>Shoot Project (Reel Tracker)</option>
+                  <option class="bg-obsidian text-softwhite" value="schedule" ${d.target === 'schedule' ? 'selected' : ''}>Schedule Block (Calendar)</option>
+                  <option class="bg-obsidian text-softwhite" value="task" ${d.target === 'task' ? 'selected' : ''}>Task Manager (Voice Reminders)</option>
+                </select>
               </div>
 
-              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <div class="col-span-2 sm:col-span-1">
-                  <label class="studio-label" for="voice-confirm-date">Date</label>
-                  <input id="voice-confirm-date" type="date" required value="${esc(d.date)}" oninput="setVoiceDraftField('date', this.value)" class="studio-input font-mono text-xs" />
+              ${d.target === 'project' ? `
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="studio-label" for="voice-confirm-company">Client / Company</label>
+                    <input id="voice-confirm-company" required list="se-companies" maxlength="80" value="${esc(d.company || '')}" oninput="setVoiceDraftField('company', this.value)" class="studio-input text-xs" placeholder="e.g. Abel" />
+                    <datalist id="se-companies">${state.companies.map(c => `<option value="${esc(c.name)}">`).join('')}</datalist>
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-title">Project / Shoot Name</label>
+                    <input id="voice-confirm-title" data-autofocus required maxlength="120" value="${esc(d.title)}" oninput="setVoiceDraftField('title', this.value)" class="studio-input text-xs" placeholder="e.g. Food Shoot" />
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div class="col-span-2 sm:col-span-1">
+                    <label class="studio-label" for="voice-confirm-date">Deadline</label>
+                    <input id="voice-confirm-date" type="date" required value="${esc(d.date)}" oninput="setVoiceDraftField('date', this.value)" class="studio-input font-mono text-xs" />
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-reels">Total Reels</label>
+                    <input id="voice-confirm-reels" type="number" min="1" max="200" required value="${Number(d.totalReels) || 4}" oninput="setVoiceDraftField('totalReels', Number(this.value))" class="studio-input font-mono text-xs" />
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-done">Completed</label>
+                    <input id="voice-confirm-done" type="number" min="0" max="200" value="${Number(d.completedReels) || 0}" oninput="setVoiceDraftField('completedReels', Number(this.value))" class="studio-input font-mono text-xs" />
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-rate">Rate / Reel (${esc(state.settings.currency)})</label>
+                    <input id="voice-confirm-rate" type="number" min="0" value="${Number(d.ratePerReel) || Number(state.settings.defaultRate) || 3500}" oninput="setVoiceDraftField('ratePerReel', Number(this.value))" class="studio-input font-mono text-xs" />
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                  <div>
+                    <label class="studio-label" for="voice-confirm-status">Status</label>
+                    <select id="voice-confirm-status" onchange="setVoiceDraftField('status', this.value)" class="studio-input text-xs">
+                      ${PROJECT_STATUSES.map(s => `<option ${d.status === s ? 'selected' : ''}>${s}</option>`).join('')}
+                    </select>
+                  </div>
+                  <label class="flex items-center gap-2 text-xs text-ash cursor-pointer pb-2">
+                    <input type="checkbox" ${d.autoCreateTasks !== false ? 'checked' : ''} onchange="setVoiceDraftField('autoCreateTasks', this.checked)" class="studio-check w-4 h-4" />
+                    Auto-create Reel 01..NN subtasks
+                  </label>
                 </div>
                 <div>
-                  <label class="studio-label" for="voice-confirm-time">Time</label>
-                  <input id="voice-confirm-time" type="time" value="${esc(d.time || '')}" oninput="setVoiceDraftField('time', this.value || null)" class="studio-input font-mono text-xs" />
+                  <label class="studio-label" for="voice-confirm-notes">Notes (Optional)</label>
+                  <input id="voice-confirm-notes" maxlength="260" value="${esc(d.notes || '')}" oninput="setVoiceDraftField('notes', this.value)" class="studio-input text-xs" placeholder="Brief or special requirements" />
                 </div>
-                <div>
-                  <label class="studio-label" for="voice-confirm-dur">Duration</label>
-                  <select id="voice-confirm-dur" onchange="setVoiceDraftField('durationMins', Number(this.value))" class="studio-input font-mono text-xs">
-                    ${[[15,'15m'],[30,'30m'],[45,'45m'],[60,'1h'],[90,'1.5h'],[120,'2h']].map(([m, lbl]) => `<option value="${m}" ${Number(d.durationMins) === m ? 'selected' : ''}>${lbl}</option>`).join('')}
-                  </select>
+              ` : `
+                <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                  <div class="sm:col-span-7">
+                    <label class="studio-label" for="voice-confirm-title">${d.target === 'schedule' ? 'Block Title' : 'Task Title'}</label>
+                    <input id="voice-confirm-title" data-autofocus required maxlength="120" value="${esc(d.title)}" oninput="setVoiceDraftField('title', this.value)" class="studio-input text-xs" placeholder="e.g. Client Call" />
+                  </div>
+                  <div class="sm:col-span-5">
+                    <label class="studio-label" for="voice-confirm-company">Client / Company (Optional)</label>
+                    <input id="voice-confirm-company" list="se-companies" maxlength="80" value="${esc(d.company || '')}" oninput="setVoiceDraftField('company', this.value)" class="studio-input text-xs" placeholder="e.g. Abel" />
+                    <datalist id="se-companies">${state.companies.map(c => `<option value="${esc(c.name)}">`).join('')}</datalist>
+                  </div>
                 </div>
-                <div>
-                  <label class="studio-label" for="voice-confirm-priority">Priority</label>
-                  <select id="voice-confirm-priority" onchange="setVoiceDraftField('priority', this.value)" class="studio-input text-xs">
-                    ${VoiceScheduler.VALID_PRIORITIES.map(p => `<option ${d.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
-                  </select>
-                </div>
-              </div>
 
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label class="studio-label" for="voice-confirm-recurrence">Recurrence</label>
-                  <select id="voice-confirm-recurrence" onchange="setVoiceDraftField('freq', this.value)" class="studio-input text-xs">
-                    <option value="none" ${recMode === 'none' ? 'selected' : ''}>Does not repeat</option>
-                    <option value="daily" ${recMode === 'daily' ? 'selected' : ''}>Daily</option>
-                    <option value="weekdays" ${recMode === 'weekdays' ? 'selected' : ''}>Weekdays (Mon–Fri)</option>
-                    <option value="weekly" ${recMode === 'weekly' ? 'selected' : ''}>Weekly (choose days)</option>
-                    <option value="monthly" ${recMode === 'monthly' ? 'selected' : ''}>Monthly</option>
-                  </select>
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div class="col-span-2 sm:col-span-1">
+                    <label class="studio-label" for="voice-confirm-date">Date</label>
+                    <input id="voice-confirm-date" type="date" required value="${esc(d.date)}" oninput="setVoiceDraftField('date', this.value)" class="studio-input font-mono text-xs" />
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-time">Time</label>
+                    <input id="voice-confirm-time" type="time" value="${esc(d.time || '')}" oninput="setVoiceDraftField('time', this.value || null)" class="studio-input font-mono text-xs" />
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-dur">Duration</label>
+                    <select id="voice-confirm-dur" onchange="setVoiceDraftField('durationMins', Number(this.value))" class="studio-input font-mono text-xs">
+                      ${[[15,'15m'],[30,'30m'],[45,'45m'],[60,'1h'],[90,'1.5h'],[120,'2h'],[180,'3h'],[240,'4h']].map(([m, lbl]) => `<option value="${m}" ${Number(d.durationMins) === m ? 'selected' : ''}>${lbl}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div>
+                    <label class="studio-label" for="voice-confirm-priority">Priority</label>
+                    <select id="voice-confirm-priority" onchange="setVoiceDraftField('priority', this.value)" class="studio-input text-xs">
+                      ${VoiceScheduler.VALID_PRIORITIES.map(p => `<option ${d.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
+                    </select>
+                  </div>
                 </div>
-                <div>
-                  <label class="studio-label" for="voice-confirm-target">Save To</label>
-                  <select id="voice-confirm-target" onchange="setVoiceDraftField('target', this.value)" class="studio-input text-xs">
-                    <option value="schedule" ${d.target === 'schedule' ? 'selected' : ''}>Schedule Block (Calendar)</option>
-                    <option value="task" ${d.target === 'task' ? 'selected' : ''}>Task Manager (Voice Reminders)</option>
-                  </select>
-                </div>
-              </div>
 
-              ${recMode === 'weekly' ? `
-                <div class="flex flex-wrap gap-1.5" role="group" aria-label="Repeat on weekdays">
-                  ${VoiceScheduler.DAY_CODES.map((code, idx) => {
-                    const active = (d.recurrence.byDay || []).includes(code);
-                    return `<button type="button" onclick="toggleVoiceDraftDay('${code}')" aria-pressed="${active}" class="px-2.5 py-1 rounded-lg font-mono text-[10px] border transition ${active ? 'bg-neon text-[var(--accent-ink)] border-neon font-bold' : 'bg-charcoal text-ash border-white/10 hover:border-white/25'}">${VoiceScheduler.DAY_NAMES_FULL[idx].slice(0, 3)}</button>`;
-                  }).join('')}
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  ${d.target === 'schedule' ? `
+                    <div>
+                      <label class="studio-label" for="voice-confirm-cat">Category</label>
+                      <select id="voice-confirm-cat" onchange="setVoiceDraftField('category', this.value)" class="studio-input text-xs">
+                        ${Object.keys(SCHEDULE_CATS).map(c => `<option ${d.category === c ? 'selected' : ''}>${c}</option>`).join('')}
+                      </select>
+                    </div>
+                  ` : ''}
+                  <div class="${d.target === 'schedule' ? '' : 'sm:col-span-2'}">
+                    <label class="studio-label" for="voice-confirm-recurrence">Recurrence</label>
+                    <select id="voice-confirm-recurrence" onchange="setVoiceDraftField('freq', this.value)" class="studio-input text-xs">
+                      <option value="none" ${recMode === 'none' ? 'selected' : ''}>Does not repeat</option>
+                      <option value="daily" ${recMode === 'daily' ? 'selected' : ''}>Daily</option>
+                      <option value="weekdays" ${recMode === 'weekdays' ? 'selected' : ''}>Weekdays (Mon–Fri)</option>
+                      <option value="weekly" ${recMode === 'weekly' ? 'selected' : ''}>Weekly (choose days)</option>
+                      <option value="monthly" ${recMode === 'monthly' ? 'selected' : ''}>Monthly</option>
+                    </select>
+                  </div>
                 </div>
-              ` : ''}
+
+                ${recMode === 'weekly' ? `
+                  <div class="flex flex-wrap gap-1.5" role="group" aria-label="Repeat on weekdays">
+                    ${VoiceScheduler.DAY_CODES.map((code, idx) => {
+                      const active = (d.recurrence.byDay || []).includes(code);
+                      return `<button type="button" onclick="toggleVoiceDraftDay('${code}')" aria-pressed="${active}" class="px-2.5 py-1 rounded-lg font-mono text-[10px] border transition ${active ? 'bg-neon text-[var(--accent-ink)] border-neon font-bold' : 'bg-charcoal text-ash border-white/10 hover:border-white/25'}">${VoiceScheduler.DAY_NAMES_FULL[idx].slice(0, 3)}</button>`;
+                    }).join('')}
+                  </div>
+                ` : ''}
+
+                <div>
+                  <label class="studio-label" for="voice-confirm-notes">Notes (Optional)</label>
+                  <input id="voice-confirm-notes" maxlength="260" value="${esc(d.notes || '')}" oninput="setVoiceDraftField('notes', this.value)" class="studio-input text-xs" placeholder="Agenda, links, or details" />
+                </div>
+              `}
 
               <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
                 <button type="button" onclick="voiceUI.draft=null; onMicButtonClick();" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5 text-neon"></i> Speak Again</button>
@@ -6376,9 +6515,9 @@
                 </button>
                 <div>
                   <div class="font-display font-bold text-base text-softwhite" role="status" aria-live="polite">
-                    ${voiceUI.isListening ? 'Listening… Tap Stop when done' : 'Tap mic to speak a task'}
+                    ${voiceUI.isListening ? 'Listening… Tap Stop when done' : 'Tap mic to speak a project, schedule, or task'}
                   </div>
-                  <div class="text-xs text-muted mt-0.5">Try: “remind me to call Ali tomorrow at 5 pm” or “add gym every Monday at 7 am”</div>
+                  <div class="text-xs text-muted mt-0.5 leading-relaxed">Try: “Create a shoot project for Abel about food for tomorrow, 4 or 5 reels” or “Schedule a client call with Abel tomorrow 4 to 5 pm”</div>
                 </div>
                 <div id="voice-live-caption" role="status" aria-live="polite" class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white/[0.03] border border-white/[0.07] font-mono text-xs text-softwhite flex items-center justify-center">
                   ${captionText ? `“${esc(captionText)}”` : (voiceUI.isListening ? 'Listening for your command…' : 'Captions of what is heard appear here.')}
@@ -6399,7 +6538,7 @@
             <form onsubmit="parseTypedVoiceCommand(event)" class="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.08] space-y-2.5">
               <label for="voice-text-fallback-input" class="studio-label">${ctor && secure ? 'Or type a command instead' : 'Text Input Fallback (Voice unavailable)'}</label>
               <div class="flex gap-2">
-                <input id="voice-text-fallback-input" maxlength="500" placeholder="e.g. remind me to call Ali tomorrow at 5 pm" value="${esc(voiceUI.finalText)}" class="studio-input text-xs flex-1" />
+                <input id="voice-text-fallback-input" maxlength="600" placeholder="e.g. Create shoot project for Abel about food tomorrow 4 or 5 reels" value="${esc(voiceUI.finalText)}" class="studio-input text-xs flex-1" />
                 <button type="submit" class="btn-neon px-4 py-2 rounded-xl font-mono text-[11px] uppercase shrink-0">Parse</button>
               </div>
             </form>

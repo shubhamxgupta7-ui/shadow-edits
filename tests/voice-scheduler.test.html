@@ -120,6 +120,127 @@
           assert(!/[\u0000-\u001F]/.test(p.rawTranscript), 'control char remained');
         });
 
+        // --- 1B. SMART CONVERSATIONAL EXTRACTION TESTS ---
+        await test('parse (project): exact Abel food shoot example', () => {
+          const p = VS.parseVoiceCommand(
+            "Create me a shoot project for Abel, and it's about food, and it's for tomorrow, and the reels are four or five, and keep the status like that",
+            ref
+          );
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Abel', `company=${p.company}`);
+          assert(p.title === 'Food Shoot' && p.projectName === 'Food Shoot', `title=${p.title}`);
+          assert(p.date === '2026-12-30' && p.deadline === '2026-12-30', `date=${p.date}`);
+          assert(p.totalReels === 5, `totalReels=${p.totalReels}`);
+          assert(p.completedReels === 0, `completedReels=${p.completedReels}`);
+          assert(p.status === 'Not Started', `status=${p.status}`);
+          assert(p.warnings.some(w => /4–5/.test(w)), `warnings=${JSON.stringify(p.warnings)}`);
+        });
+
+        await test('parse (project): Kora Apparel winter collection with rate & status', () => {
+          const p = VS.parseVoiceCommand(
+            'new project for Kora Apparel about winter collection deadline Friday 6 reels rate 4000 status in progress',
+            ref
+          );
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Kora Apparel', `company=${p.company}`);
+          assert(p.projectName === 'Winter Collection', `projectName=${p.projectName}`);
+          assert(p.deadline === '2027-01-01', `deadline=${p.deadline}`);
+          assert(p.totalReels === 6, `totalReels=${p.totalReels}`);
+          assert(p.ratePerReel === 4000, `ratePerReel=${p.ratePerReel}`);
+          assert(p.status === 'In Progress', `status=${p.status}`);
+        });
+
+        await test('parse (project): Nike shoot with completed reels, review status & notes', () => {
+          const p = VS.parseVoiceCommand(
+            'make a shoot for Nike, 3 reels, two already done, status under review, notes outdoor gym',
+            ref
+          );
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Nike', `company=${p.company}`);
+          assert(p.totalReels === 3, `totalReels=${p.totalReels}`);
+          assert(p.completedReels === 2, `completedReels=${p.completedReels}`);
+          assert(p.status === 'Under Review', `status=${p.status}`);
+          assert(p.notes === 'Outdoor gym', `notes=${p.notes}`);
+          assert(!/nike|reels|under review|outdoor gym/i.test(p.title), `title leaked fields: ${p.title}`);
+        });
+
+        await test('parse (project): known saved company & default rate options', () => {
+          const p = VS.parseVoiceCommand(
+            'create a shoot project for abel studios about brunch tomorrow 3 reels',
+            ref,
+            { knownCompanies: ['Abel Studios', 'Kora Apparel'], defaultRate: 5000 }
+          );
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Abel Studios', `company=${p.company}`);
+          assert(p.title === 'Brunch Shoot', `title=${p.title}`);
+          assert(p.totalReels === 3, `totalReels=${p.totalReels}`);
+          assert(p.ratePerReel === 5000, `ratePerReel=${p.ratePerReel}`);
+        });
+
+        await test('parse (project): unpunctuated "for Abel food reels 4" splits company & topic', () => {
+          const p = VS.parseVoiceCommand('create a shoot project for Abel food reels 4', ref);
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Abel', `company=${p.company}`);
+          assert(p.title === 'Food Shoot', `title=${p.title}`);
+          assert(p.totalReels === 4, `totalReels=${p.totalReels}`);
+        });
+
+        await test('parse (schedule): client call with Abel from 4 pm to 5 pm about food shoot music', () => {
+          const p = VS.parseVoiceCommand(
+            'schedule a client call with Abel tomorrow from 4 pm to 5 pm about food shoot music',
+            ref
+          );
+          assert(p.target === 'schedule', `target=${p.target}`);
+          assert(p.company === 'Abel', `company=${p.company}`);
+          assert(p.category === 'Client Call', `category=${p.category}`);
+          assert(p.title === 'Client Call', `title=${p.title}`);
+          assert(p.date === '2026-12-30', `date=${p.date}`);
+          assert(p.time === '16:00', `time=${p.time}`);
+          assert(p.durationMins === 60, `durationMins=${p.durationMins}`);
+          assert(/food shoot music/i.test(p.notes), `notes=${p.notes}`);
+        });
+
+        await test('parse (schedule): editing block for Abel today at 2 pm for 2 hours notes cut reel 1', () => {
+          const p = VS.parseVoiceCommand(
+            'add editing block for Abel today at 2 pm for 2 hours notes cut reel 1',
+            ref
+          );
+          assert(p.target === 'schedule', `target=${p.target}`);
+          assert(p.company === 'Abel', `company=${p.company}`);
+          assert(p.category === 'Editing', `category=${p.category}`);
+          assert(p.date === '2026-12-29', `date=${p.date}`);
+          assert(p.time === '14:00', `time=${p.time}`);
+          assert(p.durationMins === 120, `durationMins=${p.durationMins}`);
+          assert(p.notes === 'Cut reel 1', `notes=${p.notes}`);
+          assert(p.title.length <= 24 && !/notes|cut reel|abel|2 hours/i.test(p.title), `title leaked fields: ${p.title}`);
+        });
+
+        await test('parse (schedule): book a shoot with Kora tomorrow at 10 am for 3 hours', () => {
+          const p = VS.parseVoiceCommand(
+            'book a shoot with Kora tomorrow at 10 am for 3 hours',
+            ref
+          );
+          assert(p.target === 'schedule', `target=${p.target}`);
+          assert(p.company === 'Kora', `company=${p.company}`);
+          assert(p.category === 'Shoot', `category=${p.category}`);
+          assert(p.title === 'Shoot', `title=${p.title}`);
+          assert(p.date === '2026-12-30', `date=${p.date}`);
+          assert(p.time === '10:00', `time=${p.time}`);
+          assert(p.durationMins === 180, `durationMins=${p.durationMins}`);
+        });
+
+        await test('parse (task): create a task for Ali to send raw footage tomorrow high priority', () => {
+          const p = VS.parseVoiceCommand(
+            'create a task for Ali to send raw footage tomorrow high priority',
+            ref
+          );
+          assert(p.target === 'task', `target=${p.target}`);
+          assert(p.company === 'Ali', `company=${p.company}`);
+          assert(p.title === 'Send raw footage', `title=${p.title}`);
+          assert(p.priority === 'High', `priority=${p.priority}`);
+          assert(p.date === '2026-12-30', `date=${p.date}`);
+        });
+
         // --- 2. RECURRENCE & CALENDAR HELPERS ---
         await test('recurrence: weekly Monday matches Mon Jan 4 & Mon Jan 11, not Tue Jan 5', () => {
           const item = { date: '2027-01-04', recurrence: { freq: 'weekly', interval: 1, byDay: ['MO'] }, excludedDates: ['2027-01-18'] };
@@ -343,8 +464,11 @@
           const inp = d.getElementById('voice-text-fallback-input');
           inp.value = payload;
           w.parseTypedVoiceCommand({ preventDefault() {} });
-          assert(!d.querySelector('#modal-card img[src="x"]'), 'XSS img element injected!');
+          assert(d.querySelector('#modal-card img[src="x"]') === null, 'XSS img element injected!');
           assert(w.__xss !== 1, 'XSS executed!');
+          const discardBtn = [...d.querySelectorAll('#modal-card button')].find(b => /discard/i.test(b.textContent));
+          assert(discardBtn, 'Discard button missing on confirmation card');
+          discardBtn.click();
           w.closeModal();
         });
 
@@ -365,6 +489,51 @@
           const modal = d.getElementById('modal-root');
           assert(modal.getAttribute('role') === 'dialog' && modal.getAttribute('aria-modal') === 'true', 'dialog ARIA missing');
           assert(d.querySelector('#modal-card a[href="./privacy.html"]'), 'privacy policy link missing');
+          w.closeModal();
+        });
+
+        await test('integration: Shoot Project confirmation saves to Reel Tracker + creates Reel 01..05 subtasks', () => {
+          w.localStorage.clear();
+          w.applyRemoteState({}, true);
+          w.openVoiceSchedulerModal();
+          const inp = d.getElementById('voice-text-fallback-input');
+          inp.value = "Create me a shoot project for Abel, and it's about food, and it's for tomorrow, and the reels are four or five, and keep the status like that";
+          w.parseTypedVoiceCommand({ preventDefault() {} });
+          assert(d.getElementById('voice-confirm-target').value === 'project', 'target dropdown not project');
+          assert(d.getElementById('voice-confirm-company').value === 'Abel', `company input=${d.getElementById('voice-confirm-company').value}`);
+          assert(d.getElementById('voice-confirm-title').value === 'Food Shoot', `title input=${d.getElementById('voice-confirm-title').value}`);
+          assert(Number(d.getElementById('voice-confirm-reels').value) === 5, `reels input=${d.getElementById('voice-confirm-reels').value}`);
+          assert(d.getElementById('voice-confirm-status').value === 'Not Started', `status input=${d.getElementById('voice-confirm-status').value}`);
+          // Must NOT save before confirmation!
+          assert(w.getCurrentState().projects.length === 0, 'project saved before confirmation!');
+          w.confirmSaveVoiceDraft({ preventDefault() {} });
+          const st = w.getCurrentState();
+          assert(st.projects.length === 1, `expected 1 project, got ${st.projects.length}`);
+          assert(st.projects[0].company === 'Abel' && st.projects[0].name === 'Food Shoot' && st.projects[0].totalReels === 5, `saved project=${JSON.stringify(st.projects[0])}`);
+          assert(st.companies.some(c => c.name === 'Abel'), 'Abel company not auto-created');
+          const taskGrp = st.tasks.find(t => t.projectId === st.projects[0].id);
+          assert(taskGrp && taskGrp.subtasks.length === 5, 'expected 5 linked Reel subtasks');
+          assert(d.getElementById('modal-card').textContent.includes('Open Project'), 'Open Project button missing');
+          w.closeModal();
+        });
+
+        await test('integration: Schedule Block confirmation saves structured fields (company, category, notes)', () => {
+          w.openVoiceSchedulerModal();
+          const inp = d.getElementById('voice-text-fallback-input');
+          inp.value = 'schedule a client call with Abel tomorrow from 4 pm to 5 pm about food shoot music';
+          w.parseTypedVoiceCommand({ preventDefault() {} });
+          assert(d.getElementById('voice-confirm-target').value === 'schedule', 'target dropdown not schedule');
+          assert(d.getElementById('voice-confirm-company').value === 'Abel', `company=${d.getElementById('voice-confirm-company').value}`);
+          assert(d.getElementById('voice-confirm-cat').value === 'Client Call', `cat=${d.getElementById('voice-confirm-cat').value}`);
+          assert(d.getElementById('voice-confirm-time').value === '16:00', `time=${d.getElementById('voice-confirm-time').value}`);
+          assert(Number(d.getElementById('voice-confirm-dur').value) === 60, `dur=${d.getElementById('voice-confirm-dur').value}`);
+          assert(/food shoot music/i.test(d.getElementById('voice-confirm-notes').value), `notes=${d.getElementById('voice-confirm-notes').value}`);
+          const before = w.getCurrentState().schedules.length;
+          w.confirmSaveVoiceDraft({ preventDefault() {} });
+          const st = w.getCurrentState();
+          assert(st.schedules.length === before + 1, 'schedule block not saved');
+          const b = st.schedules[st.schedules.length - 1];
+          assert(b.company === 'Abel' && b.category === 'Client Call' && b.startTime === '16:00' && b.endTime === '17:00', `saved block=${JSON.stringify(b)}`);
           w.closeModal();
         });
 
