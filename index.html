@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
   <title>SHADOW EDITS WORKFLOW — Studio OS</title>
 
   <!-- PWA / Mobile & Desktop App Install Meta Tags -->
@@ -29,6 +30,8 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+  <!-- Voice-Input Task Scheduler Core Module -->
+  <script src="./voice-scheduler.js"></script>
 
   <script>
     if (window.tailwind) {
@@ -369,6 +372,15 @@
       }
     }
 
+    /* Voice listening pulse (respects prefers-reduced-motion) */
+    @keyframes micPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgb(var(--accent-rgb) / 0.55); }
+      50% { box-shadow: 0 0 0 14px rgb(var(--accent-rgb) / 0); }
+    }
+    .mic-listening {
+      animation: micPulse 1.5s ease-in-out infinite;
+    }
+
     /* Kanban accents & drag highlight */
     .kanban-todo { border-top: 2px solid #8A8A8A; }
     .kanban-progress { border-top: 2px solid var(--accent); }
@@ -549,6 +561,10 @@
             <div id="sidebar-tagline-short" class="font-mono text-[10px] text-muted truncate">Creative Studio</div>
           </div>
         </div>
+        <div class="sidebar-label px-2 pt-1 flex items-center justify-between font-mono text-[10px] text-muted">
+          <a href="./privacy.html" target="_blank" rel="noopener noreferrer" class="hover:text-neon underline decoration-white/15">Privacy Policy (Draft)</a>
+          <button onclick="openVoiceSchedulerModal()" class="hover:text-neon" aria-label="Open Voice Scheduler">Voice</button>
+        </div>
       </div>
     </aside>
 
@@ -567,6 +583,11 @@
         </div>
 
         <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <!-- Voice Task Scheduler Trigger (user-gesture only; never auto-listens) -->
+          <button id="header-voice-btn" onclick="openVoiceSchedulerModal()" aria-label="Open voice task scheduler" aria-pressed="false" title="Voice Scheduler" class="flex items-center justify-center w-9 h-9 rounded-xl bg-white/[0.03] hover:bg-neon/15 border border-white/[0.08] hover:border-neon/40 text-ash hover:text-neon transition">
+            <i data-lucide="mic" class="w-4 h-4"></i>
+          </button>
+
           <!-- Cmd+K Quick Search Trigger -->
           <button onclick="openCommandPalette()" aria-label="Quick Search" class="flex items-center gap-2.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] text-xs text-muted hover:text-softwhite transition">
             <i data-lucide="search" class="w-3.5 h-3.5"></i>
@@ -1303,6 +1324,7 @@
         customCursor: true,
         fastBoot: true,
         invoiceShowStamp: true,
+        voiceLang: 'en-IN',
         bankName: '',
         accountNo: '',
         ifsc: '',
@@ -1920,20 +1942,35 @@
       m.classList.add('hidden'); m.classList.remove('flex');
     }
 
-    function openModal(html, width = 'max-w-2xl') {
+    let lastFocusedBeforeModal = null;
+    function openModal(html, width = 'max-w-2xl', labelledBy = '') {
       isCloudModalOpen = false;
       const root = document.getElementById('modal-root');
       const card = document.getElementById('modal-card');
+      if (root.classList.contains('hidden')) {
+        lastFocusedBeforeModal = document.activeElement;
+      }
+      if (labelledBy) root.setAttribute('aria-labelledby', labelledBy);
+      else root.removeAttribute('aria-labelledby');
       card.className = `w-full ${width} max-h-[90dvh] overflow-y-auto glass-static rounded-2xl border border-white/12 p-5 sm:p-6 page-enter shadow-2xl`;
       card.innerHTML = html;
       root.classList.remove('hidden'); root.classList.add('flex');
       clearCursorActive();
       refreshIcons();
+      setTimeout(() => {
+        const focusTarget = card.querySelector('[data-autofocus], button, input, select, textarea, a[href]');
+        if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
+      }, 20);
     }
     function closeModal() {
+      stopVoiceListening(true);
       isCloudModalOpen = false;
       const root = document.getElementById('modal-root');
       root.classList.add('hidden'); root.classList.remove('flex');
+      if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function' && lastFocusedBeforeModal.isConnected) {
+        try { lastFocusedBeforeModal.focus(); } catch (_) {}
+      }
+      lastFocusedBeforeModal = null;
     }
 
     function toggleQuickNewMenu(e) {
@@ -3124,6 +3161,9 @@
                 <button onclick="taskViewMode='planner'; render();" class="px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ${taskViewMode === 'planner' ? 'bg-neon text-[var(--accent-ink)] font-bold' : 'text-ash hover:text-softwhite'}">Planner</button>
                 <button onclick="taskViewMode='kanban'; render();" class="px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ${taskViewMode === 'kanban' ? 'bg-neon text-[var(--accent-ink)] font-bold' : 'text-ash hover:text-softwhite'}">Kanban</button>
               </div>
+              <button onclick="openVoiceSchedulerModal()" aria-label="Voice task scheduler" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-xs uppercase flex items-center gap-1.5 hover:border-neon/40">
+                <i data-lucide="mic" class="w-4 h-4 text-neon"></i> Voice
+              </button>
               <button onclick="openTaskModal()" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase flex items-center gap-1.5">
                 <i data-lucide="plus" class="w-4 h-4"></i> New Main Task
               </button>
@@ -3280,6 +3320,8 @@
                               <div class="flex flex-wrap items-center gap-2">
                                 <span class="text-xs font-semibold ${st.status === 'Completed' ? 'line-through text-muted' : 'text-softwhite'} break-words">${esc(st.name)}</span>
                                 ${priorityTag(st.priority)}
+                                ${st.recurrence && st.recurrence.freq !== 'none' ? `<span class="font-mono text-[9px] uppercase px-1.5 py-0.5 rounded-full bg-neon/10 border border-neon/25 text-neon">↻ ${esc(VoiceScheduler.recurrenceLabel(st.recurrence))}</span>` : ''}
+                                ${st.source === 'voice' ? `<span class="font-mono text-[9px] uppercase px-1.5 py-0.5 rounded-full bg-white/[0.06] text-ash" title="Created with Voice Scheduler">Voice</span>` : ''}
                                 ${late ? '<span class="font-mono text-[9px] uppercase text-rose-400 font-semibold">OVERDUE</span>' : ''}
                               </div>
                               <div class="flex flex-wrap items-center gap-2 mt-1 font-mono text-[10px] text-muted">
@@ -3638,7 +3680,7 @@
 
     function getDaySchedules(iso) {
       const list = (state.schedules || [])
-        .filter(s => s.date === iso)
+        .filter(s => window.VoiceScheduler ? VoiceScheduler.doesRecurrenceMatchDate(s, iso) : s.date === iso)
         .sort((a, b) => a.startTime.localeCompare(b.startTime) || a.endTime.localeCompare(b.endTime));
       let maxEnd = -1;
       return list.map(s => {
@@ -3646,7 +3688,7 @@
         const eMin = toMinutes(s.endTime);
         const hasOverlap = sMin < maxEnd;
         if (eMin > maxEnd) maxEnd = eMin;
-        return { ...s, durationMins: Math.max(0, eMin - sMin), hasOverlap };
+        return { ...s, displayDate: iso, isRecurringInstance: s.date !== iso, durationMins: Math.max(0, eMin - sMin), hasOverlap };
       });
     }
 
@@ -3674,6 +3716,9 @@
                 <button onclick="calViewMode='schedule'; render();" class="px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase transition ${calViewMode === 'schedule' ? 'bg-neon text-[var(--accent-ink)] font-bold' : 'text-ash hover:text-softwhite'}">Schedule Maker</button>
                 <button onclick="calViewMode='calendar'; render();" class="px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase transition ${calViewMode === 'calendar' ? 'bg-neon text-[var(--accent-ink)] font-bold' : 'text-ash hover:text-softwhite'}">Month Calendar</button>
               </div>
+              <button onclick="openVoiceSchedulerModal()" aria-label="Voice task scheduler" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-xs uppercase flex items-center gap-1.5 hover:border-neon/40">
+                <i data-lucide="mic" class="w-4 h-4 text-neon"></i> Voice
+              </button>
               <button onclick="openScheduleModal(null, selectedCalDate)" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase flex items-center gap-1.5">
                 <i data-lucide="plus" class="w-4 h-4"></i> Add Block
               </button>
@@ -3699,7 +3744,7 @@
       const stripDays = Array.from({ length: 7 }, (_, i) => {
         const iso = shiftISO(mondayISO, i);
         const dObj = isoToLocalDate(iso);
-        const count = (state.schedules || []).filter(s => s.date === iso).length;
+        const count = getDaySchedules(iso).length;
         return {
           iso,
           shortDay: dObj.toLocaleDateString('en-US', { weekday: 'short' }).slice(0, 3),
@@ -3812,10 +3857,13 @@
                           <span class="font-mono text-xs font-semibold text-softwhite tabular-nums whitespace-nowrap">${formatTime12h(b.startTime)} – ${formatTime12h(b.endTime)}</span>
                           <span class="font-mono text-[10px] text-muted tabular-nums whitespace-nowrap">(${formatDuration(b.durationMins)})</span>
                           <span class="font-mono text-[9px] uppercase px-2 py-0.5 rounded-full border border-white/10 whitespace-nowrap" style="color:${col}; background:${col}16">${esc(b.category)}</span>
+                          ${b.recurrence && b.recurrence.freq !== 'none' ? `<span class="font-mono text-[9px] uppercase px-2 py-0.5 rounded-full bg-neon/10 border border-neon/30 text-neon whitespace-nowrap inline-flex items-center gap-1"><i data-lucide="repeat" class="w-2.5 h-2.5"></i>${esc(VoiceScheduler.recurrenceLabel(b.recurrence))}</span>` : ''}
+                          ${b.priority && b.priority !== 'Medium' ? priorityTag(b.priority) : ''}
                           ${b.hasOverlap ? '<span class="font-mono text-[9px] uppercase px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/35 whitespace-nowrap">● Overlap</span>' : ''}
                         </div>
                         <div class="flex items-center gap-0.5 shrink-0">
                           ${!b.completed ? `<button onclick="startFocusTimer('${b.id}')" title="Start Focus Timer" aria-label="Start Focus Timer" class="p-1.5 rounded-lg hover:bg-neon/15 text-ash hover:text-neon"><i data-lucide="play" class="w-3.5 h-3.5"></i></button>` : ''}
+                          <button onclick="downloadScheduleBlockICS('${b.id}','${selectedCalDate}')" title="Download .ics calendar event" aria-label="Download calendar file" class="p-1.5 rounded-lg hover:bg-white/[0.08] text-muted hover:text-neon"><i data-lucide="calendar-plus" class="w-3.5 h-3.5"></i></button>
                           <button onclick="nudgeBlockDuration('${b.id}', 15)" title="Add 15 min" class="px-1.5 py-1 rounded-lg hover:bg-white/[0.08] font-mono text-[10px] text-muted hover:text-softwhite whitespace-nowrap">+15m</button>
                           <button onclick="duplicateScheduleBlock('${b.id}')" title="Duplicate block" aria-label="Duplicate block" class="p-1.5 rounded-lg hover:bg-white/[0.08] text-muted hover:text-softwhite"><i data-lucide="copy" class="w-3.5 h-3.5"></i></button>
                           <button onclick="openScheduleModal('${b.id}')" title="Edit" aria-label="Edit block" class="p-1.5 rounded-lg hover:bg-white/[0.08] text-ash hover:text-softwhite"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>
@@ -3909,7 +3957,14 @@
         events.push({ date: st.deadline, color: '#B0B0B0', label: `Task: ${st.name} (${t.company})`, action: `navigate('tasks')` });
       }));
       (state.schedules || []).forEach(s => {
-        events.push({ date: s.date, color: scheduleColor(s.category), label: `${formatTime12h(s.startTime)} — ${s.title}`, action: `calViewMode='schedule'; selectedCalDate='${s.date}'; render();` });
+        for (let dayNum = 1; dayNum <= days; dayNum++) {
+          const iso = `${y}-${String(m + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+          const matches = window.VoiceScheduler ? VoiceScheduler.doesRecurrenceMatchDate(s, iso) : s.date === iso;
+          if (matches) {
+            const recTag = s.recurrence && s.recurrence.freq !== 'none' ? ` · ${VoiceScheduler.recurrenceLabel(s.recurrence)}` : '';
+            events.push({ date: iso, color: scheduleColor(s.category), label: `${formatTime12h(s.startTime)} — ${s.title}${recTag}`, action: `calViewMode='schedule'; selectedCalDate='${iso}'; render();` });
+          }
+        }
       });
       state.invoices.forEach(i => {
         events.push({ date: i.dueDate, color: '#FB7185', label: `Invoice Due: ${i.number} (${i.company})`, action: `previewInvoice('${i.id}')` });
@@ -4047,7 +4102,11 @@
         company: fd.get('company').trim(),
         projectId: fd.get('projectId') || null,
         notes: fd.get('notes').trim(),
-        completed: existing ? existing.completed : false
+        completed: existing ? existing.completed : false,
+        ...(existing?.priority ? { priority: existing.priority } : {}),
+        ...(existing?.recurrence ? { recurrence: existing.recurrence } : {}),
+        ...(Array.isArray(existing?.excludedDates) ? { excludedDates: existing.excludedDates } : {}),
+        ...(existing?.source ? { source: existing.source } : {})
       };
       if (id) {
         const i = state.schedules.findIndex(s => s.id === id);
@@ -5215,14 +5274,48 @@
             </div>
           </div>
 
+          <!-- Voice Scheduler & Privacy Settings -->
+          <div class="glass-static rounded-2xl p-5 sm:p-6 space-y-4 border border-white/10">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
+              <div>
+                <h3 class="font-display font-bold text-base text-softwhite">Voice Scheduler &amp; Privacy</h3>
+                <p class="text-xs text-muted">Speech is processed on-device when supported, otherwise by your browser vendor’s speech service. Only text is saved.</p>
+              </div>
+              <button type="button" onclick="openVoiceSchedulerModal()" class="px-3 py-1.5 rounded-lg bg-neon/10 hover:bg-neon hover:text-[var(--accent-ink)] border border-neon/30 text-neon font-mono text-[10px] uppercase font-semibold transition flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5"></i> Open Voice</button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div>
+                <label class="studio-label" for="settings-voice-lang">Default Speech Language</label>
+                <select id="settings-voice-lang" onchange="state.settings.voiceLang=this.value; saveState(false); toast('Voice language updated');" class="studio-input font-mono text-xs">
+                  <option value="en-IN" ${(s.voiceLang || 'en-IN') === 'en-IN' ? 'selected' : ''}>English (India) — en-IN</option>
+                  <option value="en-US" ${s.voiceLang === 'en-US' ? 'selected' : ''}>English (US) — en-US</option>
+                  <option value="en-GB" ${s.voiceLang === 'en-GB' ? 'selected' : ''}>English (UK) — en-GB</option>
+                </select>
+              </div>
+              <div class="flex flex-col justify-between gap-2 p-3 rounded-xl bg-obsidian border border-white/[0.07]">
+                <div class="font-mono text-[10px] uppercase text-muted">Consent Status</div>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-mono text-xs ${hasVoiceConsent() ? 'text-neon' : 'text-ash'}">${hasVoiceConsent() ? 'Allowed' : 'Not granted yet'}</span>
+                  ${hasVoiceConsent() ? `<button type="button" onclick="revokeVoiceConsent(); render();" class="font-mono text-[10px] uppercase text-rose-300 hover:underline">Revoke Consent</button>` : ''}
+                </div>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+              <span class="font-mono text-[10px] text-muted">
+                Web Speech API: <strong class="text-softwhite">${VoiceScheduler.getSpeechRecognitionCtor() ? 'Supported' : 'Unsupported (Text fallback active)'}</strong>
+              </span>
+              <a href="./privacy.html" target="_blank" rel="noopener noreferrer" class="font-mono text-[10px] uppercase text-neon hover:underline">Privacy Policy &amp; DPDP/GDPR Notice (Draft) ↗</a>
+            </div>
+          </div>
+
           <!-- Data Management -->
           <div class="glass-static rounded-2xl p-5 sm:p-6 space-y-4 border border-white/10">
             <div>
-              <h3 class="font-display font-bold text-base text-softwhite">Backups, Exports & Reset</h3>
-              <p class="text-xs text-muted mt-0.5">Download full JSON backups, accounting CSV spreadsheets, or reset your local workspace.</p>
+              <h3 class="font-display font-bold text-base text-softwhite">Backups, Exports &amp; Reset</h3>
+              <p class="text-xs text-muted mt-0.5">Download full JSON backups, accounting CSV spreadsheets, or permanently erase all local data.</p>
             </div>
             <div class="flex flex-wrap gap-2.5">
-              <button type="button" onclick="exportBackupJSON()" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="download" class="w-3.5 h-3.5 text-neon"></i> Export JSON</button>
+              <button type="button" onclick="exportBackupJSON()" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="download" class="w-3.5 h-3.5 text-neon"></i> Export My Data</button>
               <label class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5 cursor-pointer">
                 <i data-lucide="upload" class="w-3.5 h-3.5 text-neon"></i> Import JSON
                 <input type="file" accept=".json" class="hidden" onchange="importBackupJSON(event)" />
@@ -5231,7 +5324,7 @@
               <button type="button" onclick="exportLedgerCSV()" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="table" class="w-3.5 h-3.5 text-neon"></i> Ledger CSV</button>
               <button type="button" onclick="loadSampleData()" class="btn-ghost px-3.5 py-2 rounded-xl font-mono text-[11px] uppercase text-ash">Load Sample Data</button>
               <button type="button" onclick="clearAllData()" class="px-3.5 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 font-mono text-[11px] uppercase text-rose-300 flex items-center gap-1.5 transition">
-                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Clear All Data
+                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Delete All My Data
               </button>
             </div>
           </div>
@@ -5564,12 +5657,14 @@
 
     function clearAllData() {
       const summary = `${state.projects.length} projects, ${state.tasks.length} task groups, ${(state.schedules || []).length} schedule blocks, ${state.invoices.length} invoices, ${state.transactions.length} ledger entries, and ${state.companies.length} companies`;
-      confirmAction('Clear All Data', `This resets your workspace and deletes ${summary}. Invoice numbering resets to 001.`, () => {
-        pushUndo('Clear All Data');
+      confirmAction('Delete All My Data', `This resets your workspace, clears your voice consent preference, and deletes ${summary}. Invoice numbering resets to 001.`, () => {
+        pushUndo('Delete All Data');
         stopFocusTimer(false);
+        stopVoiceListening(true);
+        revokeVoiceConsent(true);
         state = JSON.parse(JSON.stringify(defaultState));
-        saveState(); closeModal(); toast('Workspace reset to fresh state', 'info', true); render();
-      }, 'Clear All');
+        saveState(); closeModal(); toast('All data & voice consent deleted', 'info', true); render();
+      }, 'Delete All');
     }
 
     // =========================================================================
@@ -5618,6 +5713,8 @@
     function renderCommandResults(q) {
       const query = String(q || '').trim().toLowerCase();
       const all = [
+        { label: 'Voice Command — Speak or Type a Task', tag: 'VOICE', run: () => openVoiceSchedulerModal() },
+        { label: 'Privacy Policy & Voice Consent (Draft)', tag: 'LEGAL', run: () => window.open('./privacy.html', '_blank', 'noopener,noreferrer') },
         { label: 'New Shoot Project', tag: 'ACTION', run: () => openProjectModal() },
         { label: 'New Invoice with QR', tag: 'ACTION', run: () => openInvoiceModal() },
         { label: 'New Schedule Block', tag: 'ACTION', run: () => openScheduleModal() },
@@ -5653,7 +5750,19 @@
       } else if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         openCommandPalette();
+      } else if (e.key === 'Tab') {
+        const modalRoot = document.getElementById('modal-root');
+        if (modalRoot && !modalRoot.classList.contains('hidden')) {
+          const focusables = [...document.querySelectorAll('#modal-card button:not(:disabled), #modal-card [href], #modal-card input:not(:disabled), #modal-card select:not(:disabled), #modal-card textarea:not(:disabled)')].filter(el => el.offsetParent !== null);
+          if (focusables.length) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+          }
+        }
       } else if (e.key === 'Escape') {
+        stopVoiceListening(true);
         closeCommandPalette();
         closeModal();
         closeProjectDrawer();
@@ -5726,6 +5835,588 @@
         tick();
       }
     })();
+
+    // =========================================================================
+    // 12. VOICE-INPUT TASK SCHEDULER (CONSENT, ON-DEVICE, CONFIRM, FALLBACK)
+    // =========================================================================
+    const voiceUI = {
+      isListening: false,
+      recognition: null,
+      onDeviceStatus: 'checking', // 'available' | 'downloadable' | 'downloading' | 'unavailable' | 'unsupported' | 'checking'
+      interimText: '',
+      finalText: '',
+      errorMsg: '',
+      showFallback: false,
+      draft: null,
+      lastSavedTask: null,
+      allowStart: VoiceScheduler.createRateLimiter(800)
+    };
+
+    function hasVoiceConsent() {
+      try { return localStorage.getItem(VoiceScheduler.VOICE_CONSENT_KEY) === '1'; } catch (_) { return false; }
+    }
+    function grantVoiceConsent() {
+      try { localStorage.setItem(VoiceScheduler.VOICE_CONSENT_KEY, '1'); } catch (_) {}
+    }
+    function revokeVoiceConsent(silent = false) {
+      try { localStorage.removeItem(VoiceScheduler.VOICE_CONSENT_KEY); } catch (_) {}
+      if (!silent) toast('Voice consent revoked. You will be asked before the next mic session.', 'info');
+    }
+
+    function updateHeaderVoiceButton(listening) {
+      const btn = document.getElementById('header-voice-btn');
+      if (!btn) return;
+      btn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+      btn.classList.toggle('mic-listening', listening);
+      btn.classList.toggle('bg-neon', listening);
+      btn.classList.toggle('text-[var(--accent-ink)]', listening);
+    }
+
+    function stopVoiceListening(silent = false) {
+      if (voiceUI.recognition) {
+        const rec = voiceUI.recognition;
+        voiceUI.recognition = null;
+        try { rec.abort(); } catch (_) {}
+      }
+      voiceUI.isListening = false;
+      updateHeaderVoiceButton(false);
+      if (!silent && !document.getElementById('modal-root')?.classList.contains('hidden')) {
+        renderVoiceModalBody();
+      }
+    }
+
+    function openVoiceSchedulerModal() {
+      voiceUI.errorMsg = '';
+      voiceUI.interimText = '';
+      voiceUI.lastSavedTask = null;
+      const ctor = VoiceScheduler.getSpeechRecognitionCtor();
+      const secure = VoiceScheduler.isSecureOriginForMic();
+      voiceUI.showFallback = !ctor || !secure;
+      voiceUI.onDeviceStatus = ctor ? 'checking' : 'unsupported';
+
+      openModal(`<div id="voice-modal-container"></div>`, 'max-w-xl', 'voice-modal-title');
+      renderVoiceModalBody();
+
+      if (ctor && secure) {
+        VoiceScheduler.checkOnDeviceAvailability(ctor, state.settings.voiceLang || 'en-IN').then(status => {
+          voiceUI.onDeviceStatus = status;
+          const badge = document.getElementById('voice-mode-badge');
+          if (badge) renderVoiceModalBody();
+        });
+      }
+    }
+
+    function openVoiceConsentModal() {
+      const c = VoiceScheduler.VOICE_CONSENT_COPY;
+      const syncNote = (window.CloudSync && window.CloudSync.enabled)
+        ? ' Note: GitHub Gist sync is connected, so saved task text will also sync to your private GitHub Gist (audio is never uploaded).'
+        : '';
+      openModal(`
+        <div class="space-y-4">
+          <div class="flex items-start gap-3">
+            <div class="w-10 h-10 rounded-xl bg-neon/15 border border-neon/35 flex items-center justify-center text-neon shrink-0">
+              <i data-lucide="mic" class="w-5 h-5"></i>
+            </div>
+            <div>
+              <h2 id="voice-consent-title" class="font-display text-xl font-bold text-softwhite">${esc(c.title)}</h2>
+              <p class="font-mono text-[10px] uppercase tracking-widest text-muted mt-0.5">One-time notice · Change anytime in Settings</p>
+            </div>
+          </div>
+          <p class="text-sm text-ash leading-relaxed">${esc(c.body)}${esc(syncNote)}</p>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+            <a href="./privacy.html" target="_blank" rel="noopener noreferrer" class="font-mono text-[10px] uppercase text-neon hover:underline">Read Draft Privacy Policy (DPDP / GDPR) ↗</a>
+            <div class="flex gap-2 ml-auto">
+              <button type="button" onclick="handleVoiceConsentCancel()" class="btn-ghost px-4 py-2 rounded-xl font-mono text-xs uppercase">${esc(c.cancelLabel)}</button>
+              <button type="button" data-autofocus onclick="handleVoiceConsentAllow()" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase">${esc(c.allowLabel)}</button>
+            </div>
+          </div>
+        </div>
+      `, 'max-w-lg', 'voice-consent-title');
+    }
+
+    function handleVoiceConsentCancel() {
+      openVoiceSchedulerModal();
+      voiceUI.showFallback = true;
+      voiceUI.errorMsg = 'Voice input canceled — no microphone access requested. You can type your task below instead.';
+      renderVoiceModalBody();
+    }
+
+    function handleVoiceConsentAllow() {
+      grantVoiceConsent();
+      openModal(`<div id="voice-modal-container"></div>`, 'max-w-xl', 'voice-modal-title');
+      // Start synchronously inside user click activation so browser mic prompt is allowed
+      startVoiceListeningNow();
+    }
+
+    function onMicButtonClick() {
+      if (voiceUI.isListening) {
+        if (voiceUI.recognition) {
+          try { voiceUI.recognition.stop(); } catch (_) { stopVoiceListening(false); }
+        } else {
+          stopVoiceListening(false);
+        }
+        return;
+      }
+      if (!VoiceScheduler.isSecureOriginForMic()) {
+        voiceUI.errorMsg = 'Microphone access requires HTTPS (or localhost). Please open this site over HTTPS or use the text input below.';
+        voiceUI.showFallback = true;
+        renderVoiceModalBody();
+        return;
+      }
+      const ctor = VoiceScheduler.getSpeechRecognitionCtor();
+      if (!ctor) {
+        voiceUI.errorMsg = 'Speech recognition is not supported in this browser. Type your task below instead.';
+        voiceUI.showFallback = true;
+        renderVoiceModalBody();
+        return;
+      }
+      if (!hasVoiceConsent()) {
+        openVoiceConsentModal();
+        return;
+      }
+      startVoiceListeningNow();
+    }
+
+    async function downloadLocalVoicePack() {
+      const ctor = VoiceScheduler.getSpeechRecognitionCtor();
+      if (!ctor) return;
+      voiceUI.onDeviceStatus = 'downloading';
+      renderVoiceModalBody();
+      try {
+        await VoiceScheduler.installOnDeviceModel(ctor, state.settings.voiceLang || 'en-IN');
+        voiceUI.onDeviceStatus = await VoiceScheduler.checkOnDeviceAvailability(ctor, state.settings.voiceLang || 'en-IN');
+        toast('On-device speech model installed');
+      } catch (_) {
+        voiceUI.onDeviceStatus = 'unavailable';
+        toast('Could not download on-device model — browser speech service remains available.', 'info');
+      }
+      renderVoiceModalBody();
+    }
+
+    function startVoiceListeningNow() {
+      if (!voiceUI.allowStart()) return;
+      const ctor = VoiceScheduler.getSpeechRecognitionCtor();
+      if (!ctor || !VoiceScheduler.isSecureOriginForMic()) return;
+
+      voiceUI.errorMsg = '';
+      voiceUI.interimText = '';
+      voiceUI.finalText = '';
+      voiceUI.draft = null;
+      voiceUI.lastSavedTask = null;
+
+      let rec;
+      try {
+        rec = new ctor();
+      } catch (_) {
+        voiceUI.errorMsg = 'Could not initialize browser speech recognition. Use text input below.';
+        voiceUI.showFallback = true;
+        renderVoiceModalBody();
+        return;
+      }
+
+      const lang = state.settings.voiceLang || 'en-IN';
+      rec.lang = lang;
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      if (voiceUI.onDeviceStatus === 'available' && 'processLocally' in rec) {
+        rec.processLocally = true;
+      }
+
+      rec.onstart = () => {
+        voiceUI.isListening = true;
+        updateHeaderVoiceButton(true);
+        renderVoiceModalBody();
+      };
+
+      rec.onresult = (event) => {
+        let interim = '';
+        let finalChunk = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res[0] ? res[0].transcript : '';
+          if (res.isFinal) finalChunk += text + ' ';
+          else interim += text;
+        }
+        if (finalChunk) voiceUI.finalText = VoiceScheduler.clampText((voiceUI.finalText + ' ' + finalChunk).trim(), VoiceScheduler.MAX_TRANSCRIPT_LEN);
+        voiceUI.interimText = VoiceScheduler.clampText(interim, VoiceScheduler.MAX_TRANSCRIPT_LEN);
+        updateLiveCaptionBox();
+      };
+
+      rec.onerror = (event) => {
+        const mapped = VoiceScheduler.mapSpeechError(event.error);
+        voiceUI.errorMsg = mapped.message;
+        if (mapped.fallback) voiceUI.showFallback = true;
+        voiceUI.isListening = false;
+        voiceUI.recognition = null;
+        updateHeaderVoiceButton(false);
+        renderVoiceModalBody();
+      };
+
+      rec.onend = () => {
+        const heard = VoiceScheduler.clampText(voiceUI.finalText || voiceUI.interimText, VoiceScheduler.MAX_TRANSCRIPT_LEN);
+        voiceUI.isListening = false;
+        voiceUI.recognition = null;
+        updateHeaderVoiceButton(false);
+        if (heard) {
+          voiceUI.draft = VoiceScheduler.parseVoiceCommand(heard, todayDate());
+        } else if (!voiceUI.errorMsg) {
+          voiceUI.errorMsg = VoiceScheduler.mapSpeechError('no-speech').message;
+          voiceUI.showFallback = true;
+        }
+        renderVoiceModalBody();
+      };
+
+      voiceUI.recognition = rec;
+      try {
+        rec.start();
+        // Only flip to listening if onstart/onerror/onend did not already resolve synchronously
+        if (voiceUI.recognition === rec) {
+          voiceUI.isListening = true;
+          updateHeaderVoiceButton(true);
+          renderVoiceModalBody();
+        }
+      } catch (_) {
+        voiceUI.recognition = null;
+        voiceUI.isListening = false;
+        updateHeaderVoiceButton(false);
+        voiceUI.errorMsg = 'Could not start microphone. Please try again or type your task below.';
+        voiceUI.showFallback = true;
+        renderVoiceModalBody();
+      }
+    }
+
+    function updateLiveCaptionBox() {
+      const box = document.getElementById('voice-live-caption');
+      if (!box) return;
+      const text = (voiceUI.finalText + (voiceUI.interimText ? ' ' + voiceUI.interimText : '')).trim();
+      box.textContent = text ? `“${text}”` : 'Listening for your command…';
+    }
+
+    function parseTypedVoiceCommand(e) {
+      e.preventDefault();
+      const inp = document.getElementById('voice-text-fallback-input');
+      const raw = VoiceScheduler.clampText(inp ? inp.value : '', VoiceScheduler.MAX_TRANSCRIPT_LEN);
+      if (!raw) {
+        voiceUI.errorMsg = 'Please type a command like "remind me to call Ali tomorrow at 5 pm".';
+        renderVoiceModalBody();
+        return;
+      }
+      voiceUI.errorMsg = '';
+      voiceUI.finalText = raw;
+      voiceUI.interimText = '';
+      voiceUI.draft = VoiceScheduler.parseVoiceCommand(raw, todayDate());
+      renderVoiceModalBody();
+    }
+
+    function setVoiceDraftField(field, value) {
+      if (!voiceUI.draft) return;
+      if (field === 'freq') {
+        if (value === 'weekdays') {
+          voiceUI.draft.recurrence = { freq: 'weekly', interval: 1, byDay: ['MO', 'TU', 'WE', 'TH', 'FR'] };
+        } else if (value === 'weekly') {
+          const anchor = voiceUI.draft.date ? isoToLocalDate(voiceUI.draft.date) : todayDate();
+          const dayCode = VoiceScheduler.DAY_CODES[anchor.getDay()];
+          voiceUI.draft.recurrence = { freq: 'weekly', interval: 1, byDay: [dayCode] };
+        } else {
+          voiceUI.draft.recurrence = { freq: value, interval: 1, byDay: [] };
+        }
+        renderVoiceModalBody();
+        return;
+      }
+      voiceUI.draft[field] = value;
+      if (field === 'target') renderVoiceModalBody();
+    }
+
+    function toggleVoiceDraftDay(code) {
+      if (!voiceUI.draft) return;
+      const set = new Set(voiceUI.draft.recurrence.byDay || []);
+      if (set.has(code)) set.delete(code); else set.add(code);
+      voiceUI.draft.recurrence = { freq: 'weekly', interval: 1, byDay: [...set] };
+      renderVoiceModalBody();
+    }
+
+    function confirmSaveVoiceDraft(e) {
+      e.preventDefault();
+      if (!voiceUI.draft) return;
+      const clean = VoiceScheduler.sanitizeParsedTask(voiceUI.draft);
+      if (!clean.title) {
+        voiceUI.errorMsg = 'Please enter a task title before saving.';
+        renderVoiceModalBody();
+        return;
+      }
+
+      if (clean.target === 'schedule' && clean.time) {
+        if (!Array.isArray(state.schedules)) state.schedules = [];
+        const endTime = minutesToHHMM(toMinutes(clean.time) + clean.durationMins);
+        const block = {
+          id: uid('sch'),
+          date: clean.date,
+          startTime: clean.time,
+          endTime,
+          title: clean.title,
+          category: 'Admin',
+          company: '',
+          projectId: null,
+          notes: clean.recurrence.freq !== 'none' ? `Repeats: ${VoiceScheduler.recurrenceLabel(clean.recurrence)}` : 'Voice scheduled',
+          priority: clean.priority,
+          recurrence: clean.recurrence,
+          excludedDates: [],
+          source: 'voice',
+          completed: false
+        };
+        state.schedules.push(block);
+        selectedCalDate = clean.date;
+        calDate = isoToLocalDate(clean.date);
+      } else {
+        let group = state.tasks.find(t => t.id === 't_voice_reminders' || t.title === 'Voice Reminders');
+        if (!group) {
+          group = { id: 't_voice_reminders', projectId: null, company: 'STUDIO', title: 'Voice Reminders', subtasks: [] };
+          state.tasks.unshift(group);
+        }
+        group.subtasks.push({
+          id: uid('st'),
+          name: clean.title,
+          assignedDate: clean.date,
+          deadline: clean.date,
+          time: clean.time,
+          priority: clean.priority,
+          status: 'To Do',
+          completedAt: '',
+          recurrence: clean.recurrence,
+          source: 'voice',
+          notes: clean.time ? `Scheduled for ${formatTime12h(clean.time)}` : ''
+        });
+      }
+
+      saveState();
+      voiceUI.lastSavedTask = clean;
+      voiceUI.draft = null;
+      voiceUI.finalText = '';
+      voiceUI.interimText = '';
+      voiceUI.errorMsg = '';
+      render();
+      renderVoiceModalBody();
+      toast(`Saved "${clean.title}" (${clean.target === 'schedule' ? 'Schedule' : 'Tasks'})`);
+    }
+
+    function downloadScheduleBlockICS(blockId, dateISO) {
+      const b = (state.schedules || []).find(s => s.id === blockId);
+      if (!b) return;
+      const dur = Math.max(15, toMinutes(b.endTime) - toMinutes(b.startTime));
+      const ics = VoiceScheduler.buildICSContent({
+        title: b.title,
+        date: dateISO || b.date,
+        time: b.startTime,
+        durationMins: dur,
+        recurrence: b.recurrence || { freq: 'none', interval: 1, byDay: [] },
+        priority: b.priority || 'Medium'
+      });
+      downloadTextFile(`${b.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'event'}.ics`, ics, 'text/calendar;charset=utf-8');
+      toast('Calendar .ics file downloaded');
+    }
+
+    function downloadLastVoiceICS() {
+      if (!voiceUI.lastSavedTask) return;
+      const ics = VoiceScheduler.buildICSContent(voiceUI.lastSavedTask);
+      downloadTextFile(`${voiceUI.lastSavedTask.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'reminder'}.ics`, ics, 'text/calendar;charset=utf-8');
+      toast('Calendar .ics file downloaded');
+    }
+
+    function renderVoiceModalBody() {
+      const host = document.getElementById('voice-modal-container');
+      if (!host) return;
+      const ctor = VoiceScheduler.getSpeechRecognitionCtor();
+      const secure = VoiceScheduler.isSecureOriginForMic();
+      const curLang = state.settings.voiceLang || 'en-IN';
+      const modeBadgeMap = {
+        available: { label: 'On-device (private)', cls: 'text-neon border-neon/35 bg-neon/10' },
+        downloadable: { label: 'On-device model available', cls: 'text-amber-300 border-amber-400/35 bg-amber-500/10' },
+        downloading: { label: 'Downloading local model…', cls: 'text-sky-300 border-sky-400/35 bg-sky-500/10' },
+        unavailable: { label: 'Browser speech service', cls: 'text-ash border-white/15 bg-white/[0.05]' },
+        checking: { label: 'Checking on-device support…', cls: 'text-muted border-white/10 bg-white/[0.03]' },
+        unsupported: { label: 'Text fallback mode', cls: 'text-amber-300 border-amber-400/35 bg-amber-500/10' }
+      };
+      const badge = modeBadgeMap[voiceUI.onDeviceStatus] || modeBadgeMap.unavailable;
+
+      const d = voiceUI.draft;
+      const captionText = (voiceUI.finalText + (voiceUI.interimText ? ' ' + voiceUI.interimText : '')).trim();
+      const saved = voiceUI.lastSavedTask;
+      const recMode = d
+        ? (d.recurrence.freq === 'weekly' && d.recurrence.byDay.length === 5 && ['MO','TU','WE','TH','FR'].every(x => d.recurrence.byDay.includes(x)) ? 'weekdays' : d.recurrence.freq)
+        : 'none';
+
+      host.innerHTML = `
+        <div class="space-y-4">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <h2 id="voice-modal-title" class="font-display text-2xl font-bold text-softwhite">Voice Scheduler</h2>
+              <div class="flex flex-wrap items-center gap-2 mt-1.5">
+                <span id="voice-mode-badge" class="inline-flex items-center px-2 py-0.5 rounded-full border font-mono text-[9.5px] uppercase tracking-wider ${badge.cls}">${esc(badge.label)}</span>
+                ${voiceUI.onDeviceStatus === 'downloadable' ? `<button type="button" onclick="downloadLocalVoicePack()" class="font-mono text-[10px] uppercase text-neon hover:underline">Download Local Model</button>` : ''}
+              </div>
+            </div>
+            <button type="button" onclick="closeModal()" aria-label="Close voice scheduler" class="p-2 rounded-xl hover:bg-white/[0.08] text-muted hover:text-softwhite">
+              <i data-lucide="x" class="w-4 h-4"></i>
+            </button>
+          </div>
+
+          ${voiceUI.errorMsg ? `
+            <div role="alert" aria-live="assertive" class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 flex items-start gap-2">
+              <i data-lucide="alert-circle" class="w-4 h-4 text-rose-400 shrink-0 mt-0.5"></i>
+              <span>${esc(voiceUI.errorMsg)}</span>
+            </div>
+          ` : ''}
+
+          ${saved ? `
+            <div class="p-4 rounded-2xl bg-neon/[0.07] border border-neon/35 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="font-mono text-[10px] uppercase tracking-widest text-neon">Saved — Review Calendar Export</div>
+                <span class="font-mono text-[10px] text-softwhite">${esc(saved.target === 'schedule' ? 'Schedule Block' : 'Task Manager')}</span>
+              </div>
+              <div class="text-sm font-semibold text-softwhite">${esc(saved.title)}</div>
+              <div class="font-mono text-[11px] text-ash">${esc(saved.date)}${saved.time ? ` · ${formatTime12h(saved.time)}` : ''}${saved.recurrence.freq !== 'none' ? ` · ↻ ${esc(VoiceScheduler.recurrenceLabel(saved.recurrence))}` : ''} · ${esc(saved.priority)}</div>
+              <div class="flex flex-wrap gap-2 pt-1">
+                <button type="button" onclick="downloadLastVoiceICS()" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="calendar-plus" class="w-3.5 h-3.5 text-neon"></i> Download .ics</button>
+                <a href="${esc(VoiceScheduler.buildGoogleCalendarUrl(saved))}" target="_blank" rel="noopener noreferrer" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="external-link" class="w-3.5 h-3.5 text-neon"></i> Add to Google Calendar</a>
+                <button type="button" onclick="voiceUI.lastSavedTask=null; renderVoiceModalBody();" class="btn-neon px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ml-auto">Add Another</button>
+              </div>
+            </div>
+          ` : d ? `
+            <!-- Mandatory Confirmation Card (Never auto-saves) -->
+            <form onsubmit="confirmSaveVoiceDraft(event)" class="p-4 rounded-2xl bg-obsidian border border-neon/35 space-y-3.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[10px] uppercase tracking-widest text-neon">Confirm Before Saving</span>
+                <button type="button" onclick="voiceUI.draft=null; voiceUI.errorMsg=''; renderVoiceModalBody();" class="font-mono text-[10px] uppercase text-muted hover:text-softwhite">Discard</button>
+              </div>
+
+              <div class="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] text-xs text-ash" role="status" aria-live="polite">
+                <span class="font-mono text-[9.5px] uppercase text-muted mr-1">What I heard:</span>
+                <span class="text-softwhite">“${esc(d.rawTranscript)}”</span>
+              </div>
+
+              ${(d.warnings || []).length ? `
+                <div class="space-y-1">
+                  ${d.warnings.map(w => `<div class="font-mono text-[10px] text-amber-300">• ${esc(w)}</div>`).join('')}
+                </div>
+              ` : ''}
+
+              <div>
+                <label class="studio-label" for="voice-confirm-title">Task Title</label>
+                <input id="voice-confirm-title" data-autofocus required maxlength="200" value="${esc(d.title)}" oninput="setVoiceDraftField('title', this.value)" class="studio-input" placeholder="e.g. Call Ali" />
+              </div>
+
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div class="col-span-2 sm:col-span-1">
+                  <label class="studio-label" for="voice-confirm-date">Date</label>
+                  <input id="voice-confirm-date" type="date" required value="${esc(d.date)}" oninput="setVoiceDraftField('date', this.value)" class="studio-input font-mono text-xs" />
+                </div>
+                <div>
+                  <label class="studio-label" for="voice-confirm-time">Time</label>
+                  <input id="voice-confirm-time" type="time" value="${esc(d.time || '')}" oninput="setVoiceDraftField('time', this.value || null)" class="studio-input font-mono text-xs" />
+                </div>
+                <div>
+                  <label class="studio-label" for="voice-confirm-dur">Duration</label>
+                  <select id="voice-confirm-dur" onchange="setVoiceDraftField('durationMins', Number(this.value))" class="studio-input font-mono text-xs">
+                    ${[[15,'15m'],[30,'30m'],[45,'45m'],[60,'1h'],[90,'1.5h'],[120,'2h']].map(([m, lbl]) => `<option value="${m}" ${Number(d.durationMins) === m ? 'selected' : ''}>${lbl}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="studio-label" for="voice-confirm-priority">Priority</label>
+                  <select id="voice-confirm-priority" onchange="setVoiceDraftField('priority', this.value)" class="studio-input text-xs">
+                    ${VoiceScheduler.VALID_PRIORITIES.map(p => `<option ${d.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="studio-label" for="voice-confirm-recurrence">Recurrence</label>
+                  <select id="voice-confirm-recurrence" onchange="setVoiceDraftField('freq', this.value)" class="studio-input text-xs">
+                    <option value="none" ${recMode === 'none' ? 'selected' : ''}>Does not repeat</option>
+                    <option value="daily" ${recMode === 'daily' ? 'selected' : ''}>Daily</option>
+                    <option value="weekdays" ${recMode === 'weekdays' ? 'selected' : ''}>Weekdays (Mon–Fri)</option>
+                    <option value="weekly" ${recMode === 'weekly' ? 'selected' : ''}>Weekly (choose days)</option>
+                    <option value="monthly" ${recMode === 'monthly' ? 'selected' : ''}>Monthly</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="studio-label" for="voice-confirm-target">Save To</label>
+                  <select id="voice-confirm-target" onchange="setVoiceDraftField('target', this.value)" class="studio-input text-xs">
+                    <option value="schedule" ${d.target === 'schedule' ? 'selected' : ''}>Schedule Block (Calendar)</option>
+                    <option value="task" ${d.target === 'task' ? 'selected' : ''}>Task Manager (Voice Reminders)</option>
+                  </select>
+                </div>
+              </div>
+
+              ${recMode === 'weekly' ? `
+                <div class="flex flex-wrap gap-1.5" role="group" aria-label="Repeat on weekdays">
+                  ${VoiceScheduler.DAY_CODES.map((code, idx) => {
+                    const active = (d.recurrence.byDay || []).includes(code);
+                    return `<button type="button" onclick="toggleVoiceDraftDay('${code}')" aria-pressed="${active}" class="px-2.5 py-1 rounded-lg font-mono text-[10px] border transition ${active ? 'bg-neon text-[var(--accent-ink)] border-neon font-bold' : 'bg-charcoal text-ash border-white/10 hover:border-white/25'}">${VoiceScheduler.DAY_NAMES_FULL[idx].slice(0, 3)}</button>`;
+                  }).join('')}
+                </div>
+              ` : ''}
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
+                <button type="button" onclick="voiceUI.draft=null; onMicButtonClick();" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5 text-neon"></i> Speak Again</button>
+                <div class="flex gap-2">
+                  <button type="button" onclick="voiceUI.draft=null; renderVoiceModalBody();" class="btn-ghost px-3.5 py-2 rounded-xl text-xs">Cancel</button>
+                  <button type="submit" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase">Confirm &amp; Save</button>
+                </div>
+              </div>
+            </form>
+          ` : `
+            <!-- Capture Stage: Mic + Live Caption -->
+            ${ctor && secure ? `
+              <div class="p-5 rounded-2xl bg-obsidian border border-white/[0.08] flex flex-col items-center text-center gap-3.5">
+                <button type="button" data-autofocus id="voice-mic-btn" onclick="onMicButtonClick()" aria-pressed="${voiceUI.isListening ? 'true' : 'false'}" aria-label="${voiceUI.isListening ? 'Stop listening' : 'Start listening for voice command'}"
+                  class="w-20 h-20 rounded-full flex items-center justify-center border-2 transition ${voiceUI.isListening ? 'mic-listening bg-neon text-[var(--accent-ink)] border-neon' : 'bg-neon/10 hover:bg-neon/20 text-neon border-neon/45'}">
+                  <i data-lucide="${voiceUI.isListening ? 'square' : 'mic'}" class="w-8 h-8"></i>
+                </button>
+                <div>
+                  <div class="font-display font-bold text-base text-softwhite" role="status" aria-live="polite">
+                    ${voiceUI.isListening ? 'Listening… Tap Stop when done' : 'Tap mic to speak a task'}
+                  </div>
+                  <div class="text-xs text-muted mt-0.5">Try: “remind me to call Ali tomorrow at 5 pm” or “add gym every Monday at 7 am”</div>
+                </div>
+                <div id="voice-live-caption" role="status" aria-live="polite" class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white/[0.03] border border-white/[0.07] font-mono text-xs text-softwhite flex items-center justify-center">
+                  ${captionText ? `“${esc(captionText)}”` : (voiceUI.isListening ? 'Listening for your command…' : 'Captions of what is heard appear here.')}
+                </div>
+                <div class="flex flex-wrap items-center justify-center gap-2">
+                  <label class="sr-only" for="voice-lang-select">Speech language</label>
+                  <select id="voice-lang-select" onchange="state.settings.voiceLang=this.value; saveState(false); openVoiceSchedulerModal();" class="studio-input w-auto py-1.5 font-mono text-[11px]">
+                    <option value="en-IN" ${curLang === 'en-IN' ? 'selected' : ''}>en-IN</option>
+                    <option value="en-US" ${curLang === 'en-US' ? 'selected' : ''}>en-US</option>
+                    <option value="en-GB" ${curLang === 'en-GB' ? 'selected' : ''}>en-GB</option>
+                  </select>
+                  ${voiceUI.isListening ? `<button type="button" onclick="stopVoiceListening(false)" class="px-3.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-400/40 font-mono text-[10px] uppercase text-rose-200">Stop</button>` : ''}
+                </div>
+              </div>
+            ` : ''}
+
+            <!-- Text Fallback (Always shown if unsupported/insecure/denied, optional otherwise) -->
+            <form onsubmit="parseTypedVoiceCommand(event)" class="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.08] space-y-2.5">
+              <label for="voice-text-fallback-input" class="studio-label">${ctor && secure ? 'Or type a command instead' : 'Text Input Fallback (Voice unavailable)'}</label>
+              <div class="flex gap-2">
+                <input id="voice-text-fallback-input" maxlength="500" placeholder="e.g. remind me to call Ali tomorrow at 5 pm" value="${esc(voiceUI.finalText)}" class="studio-input text-xs flex-1" />
+                <button type="submit" class="btn-neon px-4 py-2 rounded-xl font-mono text-[11px] uppercase shrink-0">Parse</button>
+              </div>
+            </form>
+          `}
+
+          <!-- Data Controls & Legal Notice -->
+          <div class="pt-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-muted">
+            <div class="flex flex-wrap gap-3">
+              <button type="button" onclick="exportBackupJSON()" class="hover:text-neon uppercase">Export My Data</button>
+              <button type="button" onclick="clearAllData()" class="hover:text-rose-400 uppercase">Delete All My Data</button>
+            </div>
+            <a href="./privacy.html" target="_blank" rel="noopener noreferrer" class="hover:text-neon underline decoration-white/20 uppercase">Privacy Policy (Draft)</a>
+          </div>
+        </div>
+      `;
+      refreshIcons();
+    }
 
     // Boot App
     window.addEventListener('DOMContentLoaded', () => {

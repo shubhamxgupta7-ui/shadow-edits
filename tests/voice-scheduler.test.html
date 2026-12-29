@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Scheduler Test Suite — SHADOW EDITS</title>
+  <style>
+    body {
+      margin: 0; padding: 24px; background: #080808; color: #F5F5F5;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px;
+    }
+    h1 { font-size: 18px; margin: 0 0 6px; color: #B6FF00; }
+    .summary { margin: 0 0 18px; padding: 12px 16px; border-radius: 10px; border: 1px solid #262626; background: #111; }
+    .pass { color: #B6FF00; }
+    .fail { color: #FB7185; }
+    ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+    li { padding: 8px 12px; border-radius: 8px; background: #111; border: 1px solid rgba(255,255,255,0.08); }
+    iframe { width: 1024px; height: 700px; border: 1px solid #262626; margin-top: 20px; border-radius: 10px; background: #080808; }
+  </style>
+  <script src="../voice-scheduler.js"></script>
+</head>
+<body>
+  <h1>Voice-Input Task Scheduler — Automated Test Suite</h1>
+  <div id="summary" class="summary">Running tests…</div>
+  <ul id="results"></ul>
+  <iframe id="app-frame" src="../index.html" title="App Integration Test Frame"></iframe>
+
+  <script>
+    (function () {
+      const results = [];
+      const listEl = document.getElementById('results');
+      const sumEl = document.getElementById('summary');
+
+      function record(name, ok, detail) {
+        results.push({ name, ok, detail: detail || '' });
+        const li = document.createElement('li');
+        li.className = ok ? 'pass' : 'fail';
+        li.textContent = `${ok ? 'PASS' : 'FAIL'} — ${name}${detail ? ` (${detail})` : ''}`;
+        listEl.appendChild(li);
+      }
+      function assert(cond, msg) {
+        if (!cond) throw new Error(msg);
+      }
+      async function test(name, fn) {
+        try {
+          await fn();
+          record(name, true);
+        } catch (err) {
+          record(name, false, err && err.message ? err.message : String(err));
+        }
+      }
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+      async function runAll() {
+        const VS = window.VoiceScheduler;
+        // Fixed reference: Tuesday 29 Dec 2026, 15:00 local
+        const ref = new Date(2026, 11, 29, 15, 0, 0);
+
+        // --- 1. PARSER UNIT TESTS ---
+        await test('parse: "remind me to call Ali tomorrow at 5 pm"', () => {
+          const p = VS.parseVoiceCommand('remind me to call Ali tomorrow at 5 pm', ref);
+          assert(p.title === 'Call Ali', `title=${p.title}`);
+          assert(p.date === '2026-12-30', `date=${p.date}`);
+          assert(p.time === '17:00', `time=${p.time}`);
+          assert(p.recurrence.freq === 'none', `freq=${p.recurrence.freq}`);
+          assert(p.priority === 'Medium', `priority=${p.priority}`);
+          assert(p.target === 'schedule', `target=${p.target}`);
+        });
+
+        await test('parse: "add gym every Monday at 7 am"', () => {
+          const p = VS.parseVoiceCommand('add gym every Monday at 7 am', ref);
+          assert(p.title === 'Gym', `title=${p.title}`);
+          assert(p.date === '2027-01-04', `date=${p.date}`); // next Monday from Tue Dec 29 2026
+          assert(p.time === '07:00', `time=${p.time}`);
+          assert(p.recurrence.freq === 'weekly' && p.recurrence.byDay.join(',') === 'MO', `rec=${JSON.stringify(p.recurrence)}`);
+          assert(p.target === 'schedule', `target=${p.target}`);
+        });
+
+        await test('parse: "urgent submit invoice Friday 11:30 am"', () => {
+          const p = VS.parseVoiceCommand('urgent submit invoice Friday 11:30 am', ref);
+          assert(p.title === 'Submit invoice', `title=${p.title}`);
+          assert(p.date === '2027-01-01', `date=${p.date}`);
+          assert(p.time === '11:30', `time=${p.time}`);
+          assert(p.priority === 'Urgent', `priority=${p.priority}`);
+        });
+
+        await test('parse: "every weekday standup at 9 am"', () => {
+          const p = VS.parseVoiceCommand('every weekday standup at 9 am', ref);
+          assert(p.title === 'Standup', `title=${p.title}`);
+          assert(p.time === '09:00', `time=${p.time}`);
+          assert(p.recurrence.byDay.join(',') === 'MO,TU,WE,TH,FR', `byDay=${p.recurrence.byDay}`);
+        });
+
+        await test('parse: "low priority clean desk" (no time -> task)', () => {
+          const p = VS.parseVoiceCommand('low priority clean desk', ref);
+          assert(p.title === 'Clean desk', `title=${p.title}`);
+          assert(p.time === null, `time=${p.time}`);
+          assert(p.priority === 'Low', `priority=${p.priority}`);
+          assert(p.target === 'task', `target=${p.target}`);
+          assert(p.warnings.some(w => /no time/i.test(w)), 'missing no-time warning');
+        });
+
+        await test('parse: Indian English STT "call Sam 5.30 p.m." + past time rolls forward', () => {
+          const p = VS.parseVoiceCommand('remind me to call Sam 10.30 a.m.', ref);
+          assert(p.time === '10:30', `time=${p.time}`);
+          assert(p.date === '2026-12-30', `expected roll to tomorrow, got ${p.date}`);
+          assert(p.warnings.some(w => /passed today/i.test(w)), 'missing rollover warning');
+        });
+
+        await test('parse: empty/filler speech warns cleanly', () => {
+          const p = VS.parseVoiceCommand('um uh', ref);
+          assert(p.title === '', `expected empty title, got ${p.title}`);
+          assert(p.warnings.length >= 1, 'expected warning');
+        });
+
+        await test('parse: clamps oversized transcript & strips control chars', () => {
+          const dirty = 'add test\u0000\u0007 ' + 'a'.repeat(700);
+          const p = VS.parseVoiceCommand(dirty, ref);
+          assert(p.rawTranscript.length <= VS.MAX_TRANSCRIPT_LEN, `len=${p.rawTranscript.length}`);
+          assert(!/[\u0000-\u001F]/.test(p.rawTranscript), 'control char remained');
+        });
+
+        // --- 2. RECURRENCE & CALENDAR HELPERS ---
+        await test('recurrence: weekly Monday matches Mon Jan 4 & Mon Jan 11, not Tue Jan 5', () => {
+          const item = { date: '2027-01-04', recurrence: { freq: 'weekly', interval: 1, byDay: ['MO'] }, excludedDates: ['2027-01-18'] };
+          assert(VS.doesRecurrenceMatchDate(item, '2027-01-04') === true, 'anchor Monday');
+          assert(VS.doesRecurrenceMatchDate(item, '2027-01-11') === true, 'next Monday');
+          assert(VS.doesRecurrenceMatchDate(item, '2027-01-05') === false, 'Tuesday should not match');
+          assert(VS.doesRecurrenceMatchDate(item, '2027-01-18') === false, 'excluded date should not match');
+        });
+
+        await test('recurrence: monthly Jan 31 clamps cleanly to Feb 28', () => {
+          const item = { date: '2027-01-31', recurrence: { freq: 'monthly', interval: 1, byDay: [] } };
+          assert(VS.doesRecurrenceMatchDate(item, '2027-02-28') === true, 'Feb 28 should match');
+          assert(VS.doesRecurrenceMatchDate(item, '2027-03-31') === true, 'Mar 31 should match');
+        });
+
+        await test('calendar: .ics and Google Calendar URL contain RRULE and escaped fields', () => {
+          const task = { title: 'Gym, Cardio; Run', date: '2027-01-04', time: '07:00', durationMins: 60, recurrence: { freq: 'weekly', interval: 1, byDay: ['MO'] }, priority: 'High' };
+          const ics = VS.buildICSContent(task);
+          assert(ics.includes('RRULE:FREQ=WEEKLY;BYDAY=MO'), 'ICS RRULE missing');
+          assert(ics.includes('SUMMARY:Gym\\, Cardio\\; Run'), 'ICS escaping missing');
+          const url = VS.buildGoogleCalendarUrl(task);
+          assert(url.startsWith('https://calendar.google.com/calendar/render?'), 'bad gcal URL');
+          assert(url.includes('RRULE%3AFREQ%3DWEEKLY%3BBYDAY%3DMO'), 'gcal RRULE missing');
+        });
+
+        // --- 3. APP INTEGRATION TESTS (IFRAME OF ../index.html) ---
+        const frame = document.getElementById('app-frame');
+        await new Promise((resolve) => {
+          if (frame.contentDocument && frame.contentDocument.readyState === 'complete') resolve();
+          else frame.addEventListener('load', resolve, { once: true });
+        });
+        await wait(700);
+        const w = frame.contentWindow;
+        const d = frame.contentDocument;
+
+        // Clean slate before tests (using production APIs only)
+        w.localStorage.clear();
+        w.applyRemoteState({}, true);
+
+        await test('integration: mic never starts automatically on load', () => {
+          const btn = d.getElementById('header-voice-btn');
+          assert(btn && btn.getAttribute('aria-pressed') === 'false', 'mic button should start unpressed');
+        });
+
+        await test('integration: UNSUPPORTED BROWSER shows text fallback & saves after confirm', () => {
+          const origStd = w.SpeechRecognition;
+          const origWk = w.webkitSpeechRecognition;
+          w.SpeechRecognition = undefined;
+          w.webkitSpeechRecognition = undefined;
+          try {
+            w.openVoiceSchedulerModal();
+            const modalText = d.getElementById('modal-card').textContent;
+            assert(modalText.includes('Text fallback mode'), `missing fallback badge: ${modalText}`);
+            assert(!d.getElementById('voice-mic-btn'), 'mic button should be hidden when unsupported');
+            const inp = d.getElementById('voice-text-fallback-input');
+            assert(inp, 'text fallback input missing');
+            inp.value = 'remind me to call Ali tomorrow at 5 pm';
+            w.parseTypedVoiceCommand({ preventDefault() {} });
+            assert(d.getElementById('voice-confirm-title').value === 'Call Ali', 'confirm card title mismatch');
+            // Must NOT save before user confirms!
+            assert(w.getCurrentState().schedules.length === 0, 'saved before confirmation!');
+            w.confirmSaveVoiceDraft({ preventDefault() {} });
+            const st = w.getCurrentState();
+            assert(st.schedules.length === 1 && st.schedules[0].title === 'Call Ali', 'did not save after confirm');
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+            w.webkitSpeechRecognition = origWk;
+          }
+        });
+
+        await test('integration: CONSENT GATING (Cancel blocks start(); Allow triggers start())', async () => {
+          await wait(1000);
+          let startCalls = 0;
+          function MockRec() {
+            this.start = () => { startCalls++; if (this.onstart) this.onstart(); };
+            this.stop = () => { if (this.onend) this.onend(); };
+            this.abort = () => {};
+          }
+          MockRec.available = async () => 'available';
+          const origStd = w.SpeechRecognition;
+          w.SpeechRecognition = MockRec;
+          w.localStorage.removeItem(VS.VOICE_CONSENT_KEY);
+          try {
+            w.openVoiceSchedulerModal();
+            w.onMicButtonClick(); // should open consent dialog, NOT call start()
+            assert(startCalls === 0, `start() called before consent: ${startCalls}`);
+            assert(d.getElementById('modal-card').textContent.includes('Allow & Start Mic'), 'consent dialog missing');
+            w.handleVoiceConsentCancel();
+            assert(startCalls === 0, 'start() called after Cancel!');
+            assert(!w.hasVoiceConsent(), 'consent should remain false after Cancel');
+            // Now grant consent via Allow
+            w.onMicButtonClick();
+            w.handleVoiceConsentAllow();
+            assert(w.hasVoiceConsent(), 'consent should be granted after Allow');
+            assert(startCalls === 1, `expected 1 start() after Allow, got ${startCalls}`);
+            assert(d.getElementById('header-voice-btn').getAttribute('aria-pressed') === 'true', 'listening state not reflected');
+            assert(d.getElementById('modal-card').textContent.includes('Listening…'), 'Listening caption missing');
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+          }
+        });
+
+        await test('security: rate limiter enforces cooldown between rapid starts', () => {
+          const allow = VS.createRateLimiter(500);
+          assert(allow() === true, 'first call should be allowed');
+          assert(allow() === false, 'immediate second call should be blocked');
+        });
+
+        await test('integration: ON-DEVICE PREFERENCE sets processLocally = true when available', async () => {
+          await wait(1000);
+          let sawProcessLocally = null;
+          function MockLocalRec() {
+            this.processLocally = false;
+            this.start = () => { sawProcessLocally = this.processLocally; };
+            this.stop = () => {};
+            this.abort = () => {};
+          }
+          MockLocalRec.available = async () => 'available';
+          const origStd = w.SpeechRecognition;
+          w.SpeechRecognition = MockLocalRec;
+          w.grantVoiceConsent();
+          try {
+            w.openVoiceSchedulerModal();
+            await wait(80);
+            assert(d.getElementById('modal-card').textContent.includes('On-device (private)'), 'private badge missing');
+            w.onMicButtonClick();
+            assert(sawProcessLocally === true, `expected processLocally=true, got ${sawProcessLocally}`);
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+          }
+        });
+
+        await test('integration: PERMISSION DENIED shows friendly error & text fallback', async () => {
+          await wait(1000);
+          function MockDeniedRec() {
+            this.start = () => { if (this.onerror) this.onerror({ error: 'not-allowed' }); };
+            this.stop = () => {};
+            this.abort = () => {};
+          }
+          const origStd = w.SpeechRecognition;
+          w.SpeechRecognition = MockDeniedRec;
+          w.grantVoiceConsent();
+          try {
+            w.openVoiceSchedulerModal();
+            w.onMicButtonClick();
+            const text = d.getElementById('modal-card').textContent;
+            assert(/permission was denied/i.test(text), `missing denied message: ${text}`);
+            assert(d.getElementById('voice-text-fallback-input'), 'text fallback input not shown after denial');
+            assert(d.getElementById('header-voice-btn').getAttribute('aria-pressed') === 'false', 'still pressed after denial');
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+          }
+        });
+
+        await test('integration: NO SPEECH DETECTED shows retry message & resets mic', async () => {
+          await wait(1000);
+          function MockNoSpeechRec() {
+            this.start = () => { if (this.onerror) this.onerror({ error: 'no-speech' }); };
+            this.stop = () => {};
+            this.abort = () => {};
+          }
+          const origStd = w.SpeechRecognition;
+          w.SpeechRecognition = MockNoSpeechRec;
+          w.grantVoiceConsent();
+          try {
+            w.openVoiceSchedulerModal();
+            w.onMicButtonClick();
+            const text = d.getElementById('modal-card').textContent;
+            assert(/No speech detected/i.test(text), `missing no-speech msg: ${text}`);
+            assert(d.getElementById('header-voice-btn').getAttribute('aria-pressed') === 'false', 'still listening after no-speech');
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+          }
+        });
+
+        await test('integration: MISHEARD INPUT can be edited or rejected before saving', async () => {
+          await wait(1000);
+          function MockMisheardRec() {
+            this.start = () => {
+              if (this.onstart) this.onstart();
+              if (this.onresult) {
+                this.onresult({
+                  resultIndex: 0,
+                  results: [{ isFinal: true, 0: { transcript: 'remind me to call alley tomorrow at 5 pm' } }]
+                });
+              }
+              if (this.onend) this.onend();
+            };
+            this.stop = () => {};
+            this.abort = () => {};
+          }
+          const origStd = w.SpeechRecognition;
+          w.SpeechRecognition = MockMisheardRec;
+          w.grantVoiceConsent();
+          const beforeCount = w.getCurrentState().schedules.length;
+          try {
+            w.openVoiceSchedulerModal();
+            w.onMicButtonClick();
+            assert(d.getElementById('modal-card').textContent.includes('call alley'), 'raw caption missing');
+            assert(w.getCurrentState().schedules.length === beforeCount, 'should not save automatically');
+            // User edits misheard "Call alley" -> "Call Ali"
+            w.setVoiceDraftField('title', 'Call Ali');
+            w.confirmSaveVoiceDraft({ preventDefault() {} });
+            const st = w.getCurrentState();
+            assert(st.schedules.length === beforeCount + 1, 'should save after confirm');
+            assert(st.schedules[st.schedules.length - 1].title === 'Call Ali', 'edited title not saved');
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+          }
+        });
+
+        await test('integration: XSS transcript is safely escaped in caption & confirmation card', () => {
+          const payload = 'remind me to <img src=x onerror="window.__xss=1"> tomorrow at 3 pm';
+          w.openVoiceSchedulerModal();
+          const inp = d.getElementById('voice-text-fallback-input');
+          inp.value = payload;
+          w.parseTypedVoiceCommand({ preventDefault() {} });
+          assert(!d.querySelector('#modal-card img[src="x"]'), 'XSS img element injected!');
+          assert(w.__xss !== 1, 'XSS executed!');
+          w.closeModal();
+        });
+
+        await test('integration: storage holds text only (no audio) & clearAllData removes consent', () => {
+          const raw = w.localStorage.getItem('shadow_edits_workflow_v1') || '';
+          assert(!/data:audio|MediaRecorder|audio\/webm|audio\/wav/i.test(raw), 'unexpected audio data in storage');
+          w.grantVoiceConsent();
+          w.clearAllData();
+          d.getElementById('confirm-ok-btn').click();
+          assert(w.getCurrentState().schedules.length === 0, 'schedules not cleared');
+          assert(!w.hasVoiceConsent(), 'voice consent flag not cleared on Delete All My Data');
+        });
+
+        await test('integration: accessibility ARIA labels & Privacy Policy draft link present', () => {
+          const micBtn = d.getElementById('header-voice-btn');
+          assert(micBtn && micBtn.getAttribute('aria-label'), 'header mic button missing aria-label');
+          w.openVoiceSchedulerModal();
+          const modal = d.getElementById('modal-root');
+          assert(modal.getAttribute('role') === 'dialog' && modal.getAttribute('aria-modal') === 'true', 'dialog ARIA missing');
+          assert(d.querySelector('#modal-card a[href="./privacy.html"]'), 'privacy policy link missing');
+          w.closeModal();
+        });
+
+        const passed = results.filter(r => r.ok).length;
+        const failed = results.length - passed;
+        sumEl.className = `summary ${failed ? 'fail' : 'pass'}`;
+        sumEl.textContent = `${failed ? 'FAIL' : 'ALL_PASSED'} — ${passed}/${results.length} passed (${failed} failed)`;
+        const flag = document.createElement('div');
+        flag.id = 'TEST_SUITE_DONE';
+        flag.textContent = sumEl.textContent;
+        document.body.appendChild(flag);
+      }
+
+      runAll();
+    })();
+  </script>
+</body>
+</html>
