@@ -151,6 +151,7 @@
       <li><strong>Structured Task &amp; Studio Text (Collected Locally):</strong> When you create or confirm a voice-scheduled task, only text fields are stored—such as <code>title</code>, <code>date</code>, <code>time</code>, <code>durationMins</code>, <code>recurrence</code>, <code>priority</code>, and optional notes—along with your other studio records (projects, invoices, ledger entries, and settings).</li>
       <li><strong>Voice Consent Flag:</strong> A single local boolean preference (<code>se_voice_consent_v1</code>) recording whether you accepted the first-use voice notice.</li>
       <li><strong>Audio Recordings (NOT Collected):</strong> This app does <strong>not</strong> use <code>MediaRecorder</code>, does <strong>not</strong> store audio blobs or raw recordings, and does <strong>not</strong> send transcripts to any analytics service or third-party AI API operated by us.</li>
+      <li><strong>Optional Personal Gemini API Key (Opt-In Text Only):</strong> If <strong>you</strong> explicitly turn on AI parsing in Settings and paste your own Gemini API key (stored locally only in <code>se_gemini_api_key_v1</code>, never included in exported JSON backups or GitHub Gist sync), only the spoken/typed <strong>transcript text</strong> (never audio) is sent directly from your browser to Google’s Gemini Interactions API with <code>store: false</code> to extract structured fields. When disabled or empty, parsing stays 100% on-device.</li>
       <li><strong>No Tracking Cookies / Ads:</strong> This app does not use advertising trackers or third-party behavioral analytics.</li>
     </ul>
 
@@ -164,6 +165,7 @@
     <h2>4. Third-Party Speech Processing &amp; Cross-Border Transfers</h2>
     <ul>
       <li><strong>Browser Speech Recognition:</strong> Where the browser supports local on-device recognition (<code>SpeechRecognition.processLocally = true</code>), audio is processed on your device. Where unavailable, the browser vendor’s speech service (e.g., Google, Apple, or Microsoft) may stream audio to servers that could be located <strong>outside India</strong> under that vendor’s own privacy terms.</li>
+      <li><strong>Optional Gemini API Processing (User-Initiated, BYO Key):</strong> Only if you supply your own Google AI Studio API key and enable AI parsing, transcript text is sent directly from your browser to Google’s servers (which may be located outside India) under your Google API account terms and Privacy Policy, with stateless <code>store: false</code> enabled.</li>
       <li><strong>Optional Cloud Sync (User-Initiated):</strong> If you choose to connect your own <strong>GitHub Personal Access Token</strong> for private Gist sync, saved text data (never audio) is stored in your private GitHub Gist under GitHub’s Privacy Statement.</li>
       <li><strong>Optional Calendar Export (User-Initiated):</strong> Clicking <strong>Add to Google Calendar</strong> or downloading an <code>.ics</code> file passes only the task text you explicitly selected. This app does not request background access to your Google Calendar.</li>
       <li><strong>Static Assets:</strong> External fonts/icons/libraries (Google Fonts, Tailwind CDN, Lucide, Chart.js, QRCode.js, html2pdf.js) load from their respective CDNs, which may observe standard HTTP metadata such as your IP address.</li>
@@ -181,7 +183,7 @@
       <li><strong>Access &amp; Export:</strong> Download a complete JSON copy of your stored data anytime via <strong>Export My Data</strong> (in Settings, Cloud Sync, or the Voice Scheduler panel).</li>
       <li><strong>Correct Data:</strong> Review and edit every parsed voice task on the confirmation card before saving, and edit or delete saved tasks anytime.</li>
       <li><strong>Withdraw Consent:</strong> Stop voice processing immediately via <strong>Settings &rarr; Voice Scheduler &rarr; Revoke Voice Consent</strong>, or disable microphone access in your browser settings. You can keep using the text input fallback.</li>
-      <li><strong>Erase All Data:</strong> Permanently wipe all stored tasks, studio records, and the voice consent flag via <strong>Delete All My Data</strong> (and disconnect/clear your GitHub Gist if connected).</li>
+      <li><strong>Erase All Data:</strong> Permanently wipe all stored tasks, studio records, the voice consent flag, and any locally saved Gemini API key via <strong>Delete All My Data</strong> (and disconnect/clear your GitHub Gist if connected).</li>
       <li><strong>Grievance Redressal:</strong> Contact <span class="placeholder">[GRIEVANCE OFFICER EMAIL]</span>. Target response time: <span class="placeholder">[e.g., within 7 business days / per statutory DPDP timelines]</span>. You also have the right to complain to the Data Protection Board of India (once constituted) or your local data protection authority.</li>
     </ul>
 

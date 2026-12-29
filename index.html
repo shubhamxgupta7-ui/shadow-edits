@@ -1325,6 +1325,8 @@
         fastBoot: true,
         invoiceShowStamp: true,
         voiceLang: 'en-IN',
+        voiceAiEnabled: false,
+        voiceAiModel: 'gemini-helium',
         bankName: '',
         accountNo: '',
         ifsc: '',
@@ -5309,6 +5311,44 @@
               </span>
               <a href="./privacy.html" target="_blank" rel="noopener noreferrer" class="font-mono text-[10px] uppercase text-neon hover:underline">Privacy Policy &amp; DPDP/GDPR Notice (Draft) ↗</a>
             </div>
+
+            <!-- Optional Personal Gemini API Key (BYO Key, Browser Local Only) -->
+            <div class="mt-2 pt-4 border-t border-white/[0.07] space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <h4 class="font-display font-bold text-sm text-softwhite">AI Parsing — Personal Gemini API Key</h4>
+                    <span class="px-2 py-0.5 rounded-full font-mono text-[9px] uppercase border ${hasGeminiKey() && s.voiceAiEnabled ? 'bg-neon/10 border-neon/35 text-neon' : 'bg-white/[0.04] border-white/10 text-muted'}">${hasGeminiKey() && s.voiceAiEnabled ? 'Active' : (hasGeminiKey() ? 'Key Saved (Off)' : 'Optional')}</span>
+                  </div>
+                  <p class="text-[11px] text-muted mt-0.5">Handles rambling commands, self-corrections, and Hinglish. Only transcript <strong>text</strong> (never audio) is sent directly to Google with <code>store: false</code>. Stored only in this browser — never exported or synced to GitHub Gist.</p>
+                </div>
+                <label class="inline-flex items-center gap-2 cursor-pointer shrink-0">
+                  <input id="settings-gemini-toggle" type="checkbox" ${s.voiceAiEnabled ? 'checked' : ''} onchange="toggleVoiceAiEnabled(this.checked)" class="studio-check w-4 h-4" />
+                  <span class="font-mono text-[10px] uppercase text-softwhite">Enable AI</span>
+                </label>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div class="sm:col-span-6">
+                  <label class="studio-label" for="settings-gemini-key">Gemini API Key (Google AI Studio)</label>
+                  <input id="settings-gemini-key" type="password" autocomplete="off" spellcheck="false" placeholder="${hasGeminiKey() ? '•••••••••••• (saved locally — enter to replace)' : 'Paste AIza… key'}" class="studio-input font-mono text-xs" />
+                </div>
+                <div class="sm:col-span-3">
+                  <label class="studio-label" for="settings-gemini-model">Model</label>
+                  <select id="settings-gemini-model" onchange="state.settings.voiceAiModel=this.value; saveState(false); toast('Gemini model updated');" class="studio-input font-mono text-xs">
+                    ${VoiceScheduler.GEMINI_MODELS.map(m => `<option value="${m}" ${(s.voiceAiModel || 'gemini-helium') === m ? 'selected' : ''}>${m}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="sm:col-span-3 flex gap-1.5">
+                  <button type="button" onclick="saveGeminiApiKeyFromUI()" class="btn-neon flex-1 px-3 py-2 rounded-xl font-mono text-[10px] uppercase">Save</button>
+                  ${hasGeminiKey() ? `<button type="button" id="settings-gemini-test-btn" onclick="testGeminiApiKey()" class="btn-ghost px-2.5 py-2 rounded-xl font-mono text-[10px] uppercase">Test</button>` : ''}
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-muted">
+                <span>Use on your personal trusted device only. <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="text-neon hover:underline">Get key at AI Studio ↗</a></span>
+                ${hasGeminiKey() ? `<button type="button" onclick="clearGeminiApiKey(); render(); toast('Gemini API key removed from this browser', 'info');" class="text-rose-300 hover:underline uppercase">Remove Key</button>` : ''}
+              </div>
+              <div id="settings-gemini-status" class="hidden font-mono text-[10px] px-3 py-2 rounded-lg border"></div>
+            </div>
           </div>
 
           <!-- Data Management -->
@@ -5665,8 +5705,9 @@
         stopFocusTimer(false);
         stopVoiceListening(true);
         revokeVoiceConsent(true);
+        clearGeminiApiKey();
         state = JSON.parse(JSON.stringify(defaultState));
-        saveState(); closeModal(); toast('All data & voice consent deleted', 'info', true); render();
+        saveState(); closeModal(); toast('All data, voice consent & local Gemini key deleted', 'info', true); render();
       }, 'Delete All');
     }
 
@@ -5844,16 +5885,86 @@
     // =========================================================================
     const voiceUI = {
       isListening: false,
+      isParsing: false,
+      parseSeq: 0,
       recognition: null,
       onDeviceStatus: 'checking', // 'available' | 'downloadable' | 'downloading' | 'unavailable' | 'unsupported' | 'checking'
+      sessionBaseText: '',
       interimText: '',
       finalText: '',
+      userStopped: false,
+      maxTimer: null,
       errorMsg: '',
       showFallback: false,
       draft: null,
       lastSavedTask: null,
       allowStart: VoiceScheduler.createRateLimiter(800)
     };
+
+    // Personal Gemini API key stays strictly outside `state` so exports and Gist sync never include it.
+    function getGeminiApiKey() {
+      try { return String(localStorage.getItem(VoiceScheduler.GEMINI_KEY_STORAGE) || '').trim(); } catch (_) { return ''; }
+    }
+    function hasGeminiKey() { return Boolean(getGeminiApiKey()); }
+    function setGeminiApiKey(key) {
+      const clean = String(key || '').trim();
+      try {
+        if (clean) localStorage.setItem(VoiceScheduler.GEMINI_KEY_STORAGE, clean);
+        else localStorage.removeItem(VoiceScheduler.GEMINI_KEY_STORAGE);
+      } catch (_) {}
+    }
+    function clearGeminiApiKey() {
+      try { localStorage.removeItem(VoiceScheduler.GEMINI_KEY_STORAGE); } catch (_) {}
+    }
+    function toggleVoiceAiEnabled(enabled) {
+      if (enabled && !hasGeminiKey()) {
+        state.settings.voiceAiEnabled = false;
+        saveState(false);
+        toast('Paste and save your Gemini API key first to enable AI parsing.', 'info');
+        render();
+        return;
+      }
+      state.settings.voiceAiEnabled = Boolean(enabled);
+      saveState(false);
+      toast(enabled ? 'Gemini AI parsing enabled (text only, store: false)' : 'Switched back to on-device parser');
+      render();
+    }
+    function saveGeminiApiKeyFromUI() {
+      const inp = document.getElementById('settings-gemini-key');
+      const val = inp ? inp.value.trim() : '';
+      if (!val) {
+        toast('Paste your Gemini API key from Google AI Studio first.', 'info');
+        return;
+      }
+      setGeminiApiKey(val);
+      state.settings.voiceAiEnabled = true;
+      saveState(false);
+      if (inp) inp.value = '';
+      toast('Gemini API key saved locally in this browser & AI parsing enabled');
+      render();
+    }
+    async function testGeminiApiKey() {
+      const statusEl = document.getElementById('settings-gemini-status');
+      const key = getGeminiApiKey();
+      if (!key) return;
+      if (statusEl) {
+        statusEl.className = 'font-mono text-[10px] px-3 py-2 rounded-lg border border-white/15 bg-white/[0.04] text-ash';
+        statusEl.textContent = 'Testing connection to Gemini Interactions API…';
+      }
+      const res = await VoiceScheduler.parseVoiceCommandWithGemini(
+        'create a shoot project for Abel about food make it 6 reels, no wait 5, tomorrow',
+        todayDate(),
+        { apiKey: key, model: state.settings.voiceAiModel || 'gemini-helium', knownCompanies: getVoiceParseOptions().knownCompanies, defaultRate: getVoiceParseOptions().defaultRate }
+      );
+      if (!statusEl) return;
+      if (res.parserSource === 'gemini') {
+        statusEl.className = 'font-mono text-[10px] px-3 py-2 rounded-lg border border-neon/35 bg-neon/10 text-neon';
+        statusEl.textContent = `Connected (${res.parserModel}) — parsed "${res.company || '?'} / ${res.title} / ${res.totalReels} reels".`;
+      } else {
+        statusEl.className = 'font-mono text-[10px] px-3 py-2 rounded-lg border border-rose-500/35 bg-rose-500/10 text-rose-200';
+        statusEl.textContent = (res.warnings && res.warnings[0]) || 'Key test failed — check API key restrictions or quota.';
+      }
+    }
 
     function hasVoiceConsent() {
       try { return localStorage.getItem(VoiceScheduler.VOICE_CONSENT_KEY) === '1'; } catch (_) { return false; }
@@ -5875,7 +5986,26 @@
       btn.classList.toggle('text-[var(--accent-ink)]', listening);
     }
 
+    function clearVoiceMaxTimer() {
+      if (voiceUI.maxTimer) {
+        clearTimeout(voiceUI.maxTimer);
+        voiceUI.maxTimer = null;
+      }
+    }
+
+    function finishVoiceListeningAndParse() {
+      clearVoiceMaxTimer();
+      voiceUI.userStopped = true;
+      if (voiceUI.recognition) {
+        try { voiceUI.recognition.stop(); } catch (_) { stopVoiceListening(false); }
+      } else {
+        stopVoiceListening(false);
+      }
+    }
+
     function stopVoiceListening(silent = false) {
+      clearVoiceMaxTimer();
+      voiceUI.userStopped = true;
       if (voiceUI.recognition) {
         const rec = voiceUI.recognition;
         voiceUI.recognition = null;
@@ -5897,7 +6027,7 @@
       voiceUI.showFallback = !ctor || !secure;
       voiceUI.onDeviceStatus = ctor ? 'checking' : 'unsupported';
 
-      openModal(`<div id="voice-modal-container"></div>`, 'max-w-xl', 'voice-modal-title');
+      openModal(`<div id="voice-modal-container"></div>`, 'max-w-2xl', 'voice-modal-title');
       renderVoiceModalBody();
 
       if (ctor && secure) {
@@ -5953,11 +6083,7 @@
 
     function onMicButtonClick() {
       if (voiceUI.isListening) {
-        if (voiceUI.recognition) {
-          try { voiceUI.recognition.stop(); } catch (_) { stopVoiceListening(false); }
-        } else {
-          stopVoiceListening(false);
-        }
+        finishVoiceListeningAndParse();
         return;
       }
       if (!VoiceScheduler.isSecureOriginForMic()) {
@@ -5996,14 +6122,22 @@
       renderVoiceModalBody();
     }
 
-    function startVoiceListeningNow() {
+    function continueVoiceListening() {
+      const existing = voiceUI.draft ? voiceUI.draft.rawTranscript : (voiceUI.finalText + ' ' + voiceUI.interimText).trim();
+      startVoiceListeningNow(existing);
+    }
+
+    function startVoiceListeningNow(appendFrom = '') {
       if (!voiceUI.allowStart()) return;
       const ctor = VoiceScheduler.getSpeechRecognitionCtor();
       if (!ctor || !VoiceScheduler.isSecureOriginForMic()) return;
 
+      clearVoiceMaxTimer();
       voiceUI.errorMsg = '';
       voiceUI.interimText = '';
-      voiceUI.finalText = '';
+      voiceUI.sessionBaseText = VoiceScheduler.clampText(appendFrom, VoiceScheduler.MAX_TRANSCRIPT_LEN);
+      voiceUI.finalText = voiceUI.sessionBaseText;
+      voiceUI.userStopped = false;
       voiceUI.draft = null;
       voiceUI.lastSavedTask = null;
 
@@ -6019,7 +6153,8 @@
 
       const lang = state.settings.voiceLang || 'en-IN';
       rec.lang = lang;
-      rec.continuous = false;
+      // Continuous mode keeps listening across natural thinking pauses until the user clicks Done & Parse
+      rec.continuous = true;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
       if (voiceUI.onDeviceStatus === 'available' && 'processLocally' in rec) {
@@ -6029,24 +6164,39 @@
       rec.onstart = () => {
         voiceUI.isListening = true;
         updateHeaderVoiceButton(true);
+        clearVoiceMaxTimer();
+        // Safety cap: auto-stop & parse after 2 minutes so an open mic never runs indefinitely
+        voiceUI.maxTimer = setTimeout(() => {
+          if (voiceUI.isListening && voiceUI.recognition === rec) {
+            voiceUI.errorMsg = 'Reached 2-minute session limit — review what was captured or click Add More.';
+            finishVoiceListeningAndParse();
+          }
+        }, 120000);
         renderVoiceModalBody();
       };
 
       rec.onresult = (event) => {
-        let interim = '';
-        let finalChunk = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
+        let sessionFinal = '';
+        let sessionInterim = '';
+        for (let i = 0; i < event.results.length; i++) {
           const res = event.results[i];
           const text = res[0] ? res[0].transcript : '';
-          if (res.isFinal) finalChunk += text + ' ';
-          else interim += text;
+          if (res.isFinal) sessionFinal += text + ' ';
+          else sessionInterim += text;
         }
-        if (finalChunk) voiceUI.finalText = VoiceScheduler.clampText((voiceUI.finalText + ' ' + finalChunk).trim(), VoiceScheduler.MAX_TRANSCRIPT_LEN);
-        voiceUI.interimText = VoiceScheduler.clampText(interim, VoiceScheduler.MAX_TRANSCRIPT_LEN);
+        const combinedFinal = [voiceUI.sessionBaseText, sessionFinal.trim()].filter(Boolean).join(' ');
+        voiceUI.finalText = VoiceScheduler.clampText(combinedFinal, VoiceScheduler.MAX_TRANSCRIPT_LEN);
+        voiceUI.interimText = VoiceScheduler.clampText(sessionInterim, VoiceScheduler.MAX_TRANSCRIPT_LEN);
         updateLiveCaptionBox();
       };
 
       rec.onerror = (event) => {
+        const hasSpeechAlready = Boolean((voiceUI.finalText + ' ' + voiceUI.interimText).trim());
+        // In continuous mode, a brief silence can fire 'no-speech' even after the user already spoke
+        if (event.error === 'no-speech' && hasSpeechAlready) {
+          return;
+        }
+        clearVoiceMaxTimer();
         const mapped = VoiceScheduler.mapSpeechError(event.error);
         voiceUI.errorMsg = mapped.message;
         if (mapped.fallback) voiceUI.showFallback = true;
@@ -6057,12 +6207,22 @@
       };
 
       rec.onend = () => {
-        const heard = VoiceScheduler.clampText(voiceUI.finalText || voiceUI.interimText, VoiceScheduler.MAX_TRANSCRIPT_LEN);
+        clearVoiceMaxTimer();
+        // Join both final AND trailing interim text so stopping mid-phrase never drops the last words
+        const heard = VoiceScheduler.clampText(
+          [voiceUI.finalText, voiceUI.interimText].filter(Boolean).join(' ').trim(),
+          VoiceScheduler.MAX_TRANSCRIPT_LEN
+        );
         voiceUI.isListening = false;
         voiceUI.recognition = null;
+        voiceUI.interimText = '';
         updateHeaderVoiceButton(false);
         if (heard) {
-          voiceUI.draft = VoiceScheduler.parseVoiceCommand(heard, todayDate(), getVoiceParseOptions());
+          if (!voiceUI.userStopped && !voiceUI.errorMsg) {
+            voiceUI.errorMsg = 'Mic paused after silence — click Add More to keep speaking, or confirm below.';
+          }
+          runSmartVoiceParse(heard);
+          return;
         } else if (!voiceUI.errorMsg) {
           voiceUI.errorMsg = VoiceScheduler.mapSpeechError('no-speech').message;
           voiceUI.showFallback = true;
@@ -6080,6 +6240,7 @@
           renderVoiceModalBody();
         }
       } catch (_) {
+        clearVoiceMaxTimer();
         voiceUI.recognition = null;
         voiceUI.isListening = false;
         updateHeaderVoiceButton(false);
@@ -6091,9 +6252,16 @@
 
     function updateLiveCaptionBox() {
       const box = document.getElementById('voice-live-caption');
-      if (!box) return;
-      const text = (voiceUI.finalText + (voiceUI.interimText ? ' ' + voiceUI.interimText : '')).trim();
-      box.textContent = text ? `“${text}”` : 'Listening for your command…';
+      const countEl = document.getElementById('voice-live-count');
+      const text = [voiceUI.finalText, voiceUI.interimText].filter(Boolean).join(' ').trim();
+      if (box) {
+        box.textContent = text ? `“${text}”` : 'Listening… pause naturally and click Done & Parse when finished.';
+        box.scrollTop = box.scrollHeight;
+      }
+      if (countEl) {
+        const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
+        countEl.textContent = `${words} words · ${text.length}/${VoiceScheduler.MAX_TRANSCRIPT_LEN}`;
+      }
     }
 
     function getVoiceParseOptions() {
@@ -6101,6 +6269,30 @@
         knownCompanies: (state.companies || []).map(c => c.name).filter(Boolean),
         defaultRate: Number(state.settings.defaultRate) || 3500
       };
+    }
+
+    function runSmartVoiceParse(raw) {
+      const seq = ++voiceUI.parseSeq;
+      const aiKey = state.settings.voiceAiEnabled ? getGeminiApiKey() : '';
+      if (!aiKey) {
+        voiceUI.isParsing = false;
+        voiceUI.draft = VoiceScheduler.parseVoiceCommand(raw, todayDate(), getVoiceParseOptions());
+        renderVoiceModalBody();
+        return;
+      }
+      voiceUI.isParsing = true;
+      voiceUI.draft = null;
+      renderVoiceModalBody();
+      VoiceScheduler.parseVoiceCommandWithGemini(raw, todayDate(), {
+        ...getVoiceParseOptions(),
+        apiKey: aiKey,
+        model: state.settings.voiceAiModel || 'gemini-helium'
+      }).then(parsed => {
+        if (voiceUI.parseSeq !== seq) return;
+        voiceUI.isParsing = false;
+        voiceUI.draft = parsed;
+        renderVoiceModalBody();
+      });
     }
 
     function parseTypedVoiceCommand(e) {
@@ -6115,8 +6307,7 @@
       voiceUI.errorMsg = '';
       voiceUI.finalText = raw;
       voiceUI.interimText = '';
-      voiceUI.draft = VoiceScheduler.parseVoiceCommand(raw, todayDate(), getVoiceParseOptions());
-      renderVoiceModalBody();
+      runSmartVoiceParse(raw);
     }
 
     function setVoiceDraftField(field, value) {
@@ -6317,8 +6508,9 @@
           <div class="flex items-start justify-between gap-3">
             <div>
               <h2 id="voice-modal-title" class="font-display text-2xl font-bold text-softwhite">Voice Scheduler</h2>
-              <div class="flex flex-wrap items-center gap-2 mt-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <span id="voice-mode-badge" class="inline-flex items-center px-2 py-0.5 rounded-full border font-mono text-[9.5px] uppercase tracking-wider ${badge.cls}">${esc(badge.label)}</span>
+                ${hasGeminiKey() && state.settings.voiceAiEnabled ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full border font-mono text-[9.5px] uppercase tracking-wider text-sky-300 border-sky-400/35 bg-sky-500/10">AI: ${esc(state.settings.voiceAiModel || 'gemini-helium')}</span>` : `<button type="button" onclick="closeModal(); navigate('settings');" class="font-mono text-[10px] uppercase text-muted hover:text-neon">Optional Gemini Key →</button>`}
                 ${voiceUI.onDeviceStatus === 'downloadable' ? `<button type="button" onclick="downloadLocalVoicePack()" class="font-mono text-[10px] uppercase text-neon hover:underline">Download Local Model</button>` : ''}
               </div>
             </div>
@@ -6351,11 +6543,21 @@
                 <button type="button" onclick="voiceUI.lastSavedTask=null; renderVoiceModalBody();" class="btn-neon px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ml-auto">Add Another</button>
               </div>
             </div>
+          ` : voiceUI.isParsing ? `
+            <div class="p-6 rounded-2xl bg-obsidian border border-neon/30 flex flex-col items-center justify-center text-center gap-3">
+              <div class="w-10 h-10 rounded-full border-2 border-neon/25 border-t-neon animate-spin"></div>
+              <div class="font-display font-bold text-base text-softwhite">Analyzing with Gemini…</div>
+              <div class="text-xs text-muted max-w-sm">Sending transcript text only (<code>store: false</code>) with automatic fallback to on-device parsing.</div>
+              <button type="button" onclick="voiceUI.parseSeq++; voiceUI.isParsing=false; voiceUI.draft=VoiceScheduler.parseVoiceCommand(voiceUI.finalText, todayDate(), getVoiceParseOptions()); renderVoiceModalBody();" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase">Use On-Device Now</button>
+            </div>
           ` : d ? `
             <!-- Mandatory Confirmation Card (Never auto-saves) -->
             <form onsubmit="confirmSaveVoiceDraft(event)" class="p-4 rounded-2xl bg-obsidian border border-neon/35 space-y-3.5">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-mono text-[10px] uppercase tracking-widest text-neon">Extracted Fields — Confirm Before Saving</span>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-mono text-[10px] uppercase tracking-widest text-neon">Extracted Fields — Confirm Before Saving</span>
+                  <span id="voice-parser-source" class="px-2 py-0.5 rounded-full font-mono text-[9px] uppercase border ${d.parserSource === 'gemini' ? 'bg-sky-500/10 border-sky-400/35 text-sky-300' : 'bg-white/[0.04] border-white/10 text-muted'}">${d.parserSource === 'gemini' ? `Gemini · ${esc(d.parserModel || 'helium')}` : 'On-device parser'}</span>
+                </div>
                 <button type="button" onclick="voiceUI.draft=null; voiceUI.errorMsg=''; renderVoiceModalBody();" class="font-mono text-[10px] uppercase text-muted hover:text-softwhite">Discard</button>
               </div>
 
@@ -6391,20 +6593,20 @@
                     <input id="voice-confirm-title" data-autofocus required maxlength="120" value="${esc(d.title)}" oninput="setVoiceDraftField('title', this.value)" class="studio-input text-xs" placeholder="e.g. Food Shoot" />
                   </div>
                 </div>
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  <div class="col-span-2 sm:col-span-1">
+                <div class="grid grid-cols-2 sm:grid-cols-12 gap-2.5">
+                  <div class="col-span-2 sm:col-span-4">
                     <label class="studio-label" for="voice-confirm-date">Deadline</label>
                     <input id="voice-confirm-date" type="date" required value="${esc(d.date)}" oninput="setVoiceDraftField('date', this.value)" class="studio-input font-mono text-xs" />
                   </div>
-                  <div>
-                    <label class="studio-label" for="voice-confirm-reels">Total Reels</label>
+                  <div class="sm:col-span-2">
+                    <label class="studio-label" for="voice-confirm-reels">Reels</label>
                     <input id="voice-confirm-reels" type="number" min="1" max="200" required value="${Number(d.totalReels) || 4}" oninput="setVoiceDraftField('totalReels', Number(this.value))" class="studio-input font-mono text-xs" />
                   </div>
-                  <div>
+                  <div class="sm:col-span-3">
                     <label class="studio-label" for="voice-confirm-done">Completed</label>
                     <input id="voice-confirm-done" type="number" min="0" max="200" value="${Number(d.completedReels) || 0}" oninput="setVoiceDraftField('completedReels', Number(this.value))" class="studio-input font-mono text-xs" />
                   </div>
-                  <div>
+                  <div class="col-span-2 sm:col-span-3">
                     <label class="studio-label" for="voice-confirm-rate">Rate / Reel (${esc(state.settings.currency)})</label>
                     <input id="voice-confirm-rate" type="number" min="0" value="${Number(d.ratePerReel) || Number(state.settings.defaultRate) || 3500}" oninput="setVoiceDraftField('ratePerReel', Number(this.value))" class="studio-input font-mono text-xs" />
                   </div>
@@ -6423,7 +6625,7 @@
                 </div>
                 <div>
                   <label class="studio-label" for="voice-confirm-notes">Notes (Optional)</label>
-                  <input id="voice-confirm-notes" maxlength="260" value="${esc(d.notes || '')}" oninput="setVoiceDraftField('notes', this.value)" class="studio-input text-xs" placeholder="Brief or special requirements" />
+                  <input id="voice-confirm-notes" maxlength="500" value="${esc(d.notes || '')}" oninput="setVoiceDraftField('notes', this.value)" class="studio-input text-xs" placeholder="Brief or special requirements" />
                 </div>
               ` : `
                 <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
@@ -6438,22 +6640,22 @@
                   </div>
                 </div>
 
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  <div class="col-span-2 sm:col-span-1">
+                <div class="grid grid-cols-2 sm:grid-cols-12 gap-2.5">
+                  <div class="col-span-2 sm:col-span-4">
                     <label class="studio-label" for="voice-confirm-date">Date</label>
                     <input id="voice-confirm-date" type="date" required value="${esc(d.date)}" oninput="setVoiceDraftField('date', this.value)" class="studio-input font-mono text-xs" />
                   </div>
-                  <div>
+                  <div class="sm:col-span-3">
                     <label class="studio-label" for="voice-confirm-time">Time</label>
                     <input id="voice-confirm-time" type="time" value="${esc(d.time || '')}" oninput="setVoiceDraftField('time', this.value || null)" class="studio-input font-mono text-xs" />
                   </div>
-                  <div>
+                  <div class="sm:col-span-2">
                     <label class="studio-label" for="voice-confirm-dur">Duration</label>
                     <select id="voice-confirm-dur" onchange="setVoiceDraftField('durationMins', Number(this.value))" class="studio-input font-mono text-xs">
                       ${[[15,'15m'],[30,'30m'],[45,'45m'],[60,'1h'],[90,'1.5h'],[120,'2h'],[180,'3h'],[240,'4h']].map(([m, lbl]) => `<option value="${m}" ${Number(d.durationMins) === m ? 'selected' : ''}>${lbl}</option>`).join('')}
                     </select>
                   </div>
-                  <div>
+                  <div class="col-span-2 sm:col-span-3">
                     <label class="studio-label" for="voice-confirm-priority">Priority</label>
                     <select id="voice-confirm-priority" onchange="setVoiceDraftField('priority', this.value)" class="studio-input text-xs">
                       ${VoiceScheduler.VALID_PRIORITIES.map(p => `<option ${d.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
@@ -6493,12 +6695,15 @@
 
                 <div>
                   <label class="studio-label" for="voice-confirm-notes">Notes (Optional)</label>
-                  <input id="voice-confirm-notes" maxlength="260" value="${esc(d.notes || '')}" oninput="setVoiceDraftField('notes', this.value)" class="studio-input text-xs" placeholder="Agenda, links, or details" />
+                  <input id="voice-confirm-notes" maxlength="500" value="${esc(d.notes || '')}" oninput="setVoiceDraftField('notes', this.value)" class="studio-input text-xs" placeholder="Agenda, links, or details" />
                 </div>
               `}
 
               <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
-                <button type="button" onclick="voiceUI.draft=null; onMicButtonClick();" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5 text-neon"></i> Speak Again</button>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" onclick="continueVoiceListening()" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="plus-circle" class="w-3.5 h-3.5 text-neon"></i> Add More</button>
+                  <button type="button" onclick="voiceUI.draft=null; onMicButtonClick();" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5 text-ash"></i> Restart</button>
+                </div>
                 <div class="flex gap-2">
                   <button type="button" onclick="voiceUI.draft=null; renderVoiceModalBody();" class="btn-ghost px-3.5 py-2 rounded-xl text-xs">Cancel</button>
                   <button type="submit" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase">Confirm &amp; Save</button>
@@ -6515,12 +6720,17 @@
                 </button>
                 <div>
                   <div class="font-display font-bold text-base text-softwhite" role="status" aria-live="polite">
-                    ${voiceUI.isListening ? 'Listening… Tap Stop when done' : 'Tap mic to speak a project, schedule, or task'}
+                    ${voiceUI.isListening ? 'Listening… Pause naturally, click Done & Parse when finished' : 'Tap mic to speak a project, schedule, or task'}
                   </div>
-                  <div class="text-xs text-muted mt-0.5 leading-relaxed">Try: “Create a shoot project for Abel about food for tomorrow, 4 or 5 reels” or “Schedule a client call with Abel tomorrow 4 to 5 pm”</div>
+                  <div class="text-xs text-muted mt-0.5 leading-relaxed">Continuous mode stays open during pauses (up to 2 min / 2,000 chars). Try: “Create a shoot project for Abel about food for tomorrow, 4 or 5 reels”.</div>
                 </div>
-                <div id="voice-live-caption" role="status" aria-live="polite" class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white/[0.03] border border-white/[0.07] font-mono text-xs text-softwhite flex items-center justify-center">
-                  ${captionText ? `“${esc(captionText)}”` : (voiceUI.isListening ? 'Listening for your command…' : 'Captions of what is heard appear here.')}
+                <div class="w-full space-y-1">
+                  <div id="voice-live-caption" role="status" aria-live="polite" class="w-full min-h-[54px] max-h-36 overflow-y-auto px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] font-mono text-xs text-softwhite text-left break-words leading-relaxed">
+                    ${captionText ? `“${esc(captionText)}”` : (voiceUI.isListening ? 'Listening… pause naturally and click Done & Parse when finished.' : 'Captions of what is heard appear here.')}
+                  </div>
+                  <div class="flex justify-end px-1">
+                    <span id="voice-live-count" class="font-mono text-[10px] text-muted">${captionText ? captionText.split(/\s+/).filter(Boolean).length : 0} words · ${captionText.length}/${VoiceScheduler.MAX_TRANSCRIPT_LEN}</span>
+                  </div>
                 </div>
                 <div class="flex flex-wrap items-center justify-center gap-2">
                   <label class="sr-only" for="voice-lang-select">Speech language</label>
@@ -6529,7 +6739,10 @@
                     <option value="en-US" ${curLang === 'en-US' ? 'selected' : ''}>en-US</option>
                     <option value="en-GB" ${curLang === 'en-GB' ? 'selected' : ''}>en-GB</option>
                   </select>
-                  ${voiceUI.isListening ? `<button type="button" onclick="stopVoiceListening(false)" class="px-3.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-400/40 font-mono text-[10px] uppercase text-rose-200">Stop</button>` : ''}
+                  ${voiceUI.isListening ? `
+                    <button type="button" id="voice-done-btn" onclick="finishVoiceListeningAndParse()" class="btn-neon px-4 py-1.5 rounded-lg font-mono text-[10px] uppercase">Done &amp; Parse</button>
+                    <button type="button" onclick="stopVoiceListening(false)" class="px-3.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-400/40 font-mono text-[10px] uppercase text-rose-200">Cancel</button>
+                  ` : ''}
                 </div>
               </div>
             ` : ''}
@@ -6538,7 +6751,7 @@
             <form onsubmit="parseTypedVoiceCommand(event)" class="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.08] space-y-2.5">
               <label for="voice-text-fallback-input" class="studio-label">${ctor && secure ? 'Or type a command instead' : 'Text Input Fallback (Voice unavailable)'}</label>
               <div class="flex gap-2">
-                <input id="voice-text-fallback-input" maxlength="600" placeholder="e.g. Create shoot project for Abel about food tomorrow 4 or 5 reels" value="${esc(voiceUI.finalText)}" class="studio-input text-xs flex-1" />
+                <input id="voice-text-fallback-input" maxlength="2000" placeholder="e.g. Create shoot project for Abel about food tomorrow 4 or 5 reels" value="${esc(voiceUI.finalText)}" class="studio-input text-xs flex-1" />
                 <button type="submit" class="btn-neon px-4 py-2 rounded-xl font-mono text-[11px] uppercase shrink-0">Parse</button>
               </div>
             </form>

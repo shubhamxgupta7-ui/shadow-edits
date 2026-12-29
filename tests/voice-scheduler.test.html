@@ -114,10 +114,109 @@
         });
 
         await test('parse: clamps oversized transcript & strips control chars', () => {
-          const dirty = 'add test\u0000\u0007 ' + 'a'.repeat(700);
+          const dirty = 'add test\u0000\u0007 ' + 'a'.repeat(2500);
           const p = VS.parseVoiceCommand(dirty, ref);
-          assert(p.rawTranscript.length <= VS.MAX_TRANSCRIPT_LEN, `len=${p.rawTranscript.length}`);
+          assert(p.rawTranscript.length === VS.MAX_TRANSCRIPT_LEN, `len=${p.rawTranscript.length}`);
           assert(!/[\u0000-\u001F]/.test(p.rawTranscript), 'control char remained');
+        });
+
+        await test('parse: strips mid-sentence hesitations ("uh", "um", "what we call")', () => {
+          const p = VS.parseVoiceCommand(
+            'create me a shoot project for uh Abel, what we call, about um food, for tomorrow, 4 reels',
+            ref
+          );
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Abel', `company=${p.company}`);
+          assert(p.title === 'Food Shoot', `title=${p.title}`);
+          assert(p.totalReels === 4, `totalReels=${p.totalReels}`);
+          assert(p.date === '2026-12-30', `date=${p.date}`);
+        });
+
+        await test('parse: self-correction "make it 6 reels, no wait 5"', () => {
+          const p = VS.parseVoiceCommand('make it 6 reels, no wait 5', ref);
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.totalReels === 5, `totalReels=${p.totalReels}`);
+          assert(p.warnings.some(w => /6 → 5/.test(w)), `warnings=${JSON.stringify(p.warnings)}`);
+        });
+
+        await test('parse: multi-field self-corrections (client, topic, reels, date)', () => {
+          const p = VS.parseVoiceCommand(
+            'Create a shoot project for Abel, no wait Nike, about shoes, actually food, make it 6 reels, no wait 5, tomorrow, actually Friday',
+            ref
+          );
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'Nike', `company=${p.company}`);
+          assert(p.title === 'Food Shoot', `title=${p.title}`);
+          assert(p.totalReels === 5, `totalReels=${p.totalReels}`);
+          assert(p.deadline === '2027-01-01', `deadline=${p.deadline}`);
+        });
+
+        await test('parse: time self-correction "at 5 pm, no wait 6 pm"', () => {
+          const p = VS.parseVoiceCommand('remind me to call Ali tomorrow at 5 pm, no wait 6 pm', ref);
+          assert(p.title === 'Call Ali', `title=${p.title}`);
+          assert(p.date === '2026-12-30', `date=${p.date}`);
+          assert(p.time === '18:00', `time=${p.time}`);
+        });
+
+        await test('gemini: sends x-goog-api-key header + store:false & sanitizes structured JSON', async () => {
+          let capturedUrl = '';
+          let capturedOpts = null;
+          const mockFetch = async (url, opts) => {
+            capturedUrl = url;
+            capturedOpts = opts;
+            return {
+              ok: true,
+              json: async () => ({
+                steps: [{
+                  type: 'model_output',
+                  content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                      target: 'project',
+                      title: 'Food Shoot',
+                      company: 'Abel',
+                      date: '2026-12-30',
+                      time: null,
+                      durationMins: 30,
+                      category: 'Shoot',
+                      totalReels: 5,
+                      completedReels: 0,
+                      status: 'Not Started',
+                      ratePerReel: 3500,
+                      priority: 'Medium',
+                      recurrence: { freq: 'none', interval: 1, byDay: [] },
+                      notes: 'Self-corrected from 6',
+                      warnings: ['Correction applied: 6 → 5 reels.']
+                    })
+                  }]
+                }]
+              })
+            };
+          };
+          const res = await VS.parseVoiceCommandWithGemini(
+            'make it 6 reels, no wait 5, food shoot for Abel tomorrow',
+            ref,
+            { apiKey: 'AIzaTestFakeKey123', model: 'gemini-helium', fetchImpl: mockFetch }
+          );
+          assert(capturedUrl === 'https://generativelanguage.googleapis.com/v1/interactions', `url=${capturedUrl}`);
+          assert(!capturedUrl.includes('AIzaTestFakeKey123'), 'API key leaked into URL!');
+          assert(capturedOpts.headers['x-goog-api-key'] === 'AIzaTestFakeKey123', 'missing x-goog-api-key header');
+          const body = JSON.parse(capturedOpts.body);
+          assert(body.store === false, 'store must be false for privacy');
+          assert(body.model === 'gemini-helium', `model=${body.model}`);
+          assert(res.parserSource === 'gemini' && res.totalReels === 5 && res.company === 'Abel', `res=${JSON.stringify(res)}`);
+        });
+
+        await test('gemini: 401/network failure falls back gracefully to local on-device parser', async () => {
+          const mockFetch401 = async () => ({ ok: false, status: 401 });
+          const res = await VS.parseVoiceCommandWithGemini(
+            'make it 6 reels, no wait 5, for Abel about food tomorrow',
+            ref,
+            { apiKey: 'AIzaBadKey', fetchImpl: mockFetch401 }
+          );
+          assert(res.parserSource === 'local', `expected fallback local, got ${res.parserSource}`);
+          assert(res.totalReels === 5 && res.company === 'Abel', `fallback fields wrong: ${JSON.stringify(res)}`);
+          assert(res.warnings.some(w => /401/.test(w)), `missing 401 warning: ${JSON.stringify(res.warnings)}`);
         });
 
         // --- 1B. SMART CONVERSATIONAL EXTRACTION TESTS ---
@@ -472,14 +571,18 @@
           w.closeModal();
         });
 
-        await test('integration: storage holds text only (no audio) & clearAllData removes consent', () => {
+        await test('integration: storage holds text only (no audio) & clearAllData removes consent + Gemini key', () => {
           const raw = w.localStorage.getItem('shadow_edits_workflow_v1') || '';
           assert(!/data:audio|MediaRecorder|audio\/webm|audio\/wav/i.test(raw), 'unexpected audio data in storage');
           w.grantVoiceConsent();
+          w.setGeminiApiKey('AIzaTempTestOnly');
+          assert(w.hasGeminiKey() === true, 'Gemini key should be saved');
+          assert(!(w.localStorage.getItem('shadow_edits_workflow_v1') || '').includes('AIzaTempTestOnly'), 'Gemini key leaked into main state/exports!');
           w.clearAllData();
           d.getElementById('confirm-ok-btn').click();
           assert(w.getCurrentState().schedules.length === 0, 'schedules not cleared');
           assert(!w.hasVoiceConsent(), 'voice consent flag not cleared on Delete All My Data');
+          assert(!w.hasGeminiKey(), 'Gemini key not cleared on Delete All My Data');
         });
 
         await test('integration: accessibility ARIA labels & Privacy Policy draft link present', () => {
@@ -515,6 +618,62 @@
           assert(taskGrp && taskGrp.subtasks.length === 5, 'expected 5 linked Reel subtasks');
           assert(d.getElementById('modal-card').textContent.includes('Open Project'), 'Open Project button missing');
           w.closeModal();
+        });
+
+        await test('integration: CONTINUOUS listening keeps interim trailing words & supports Add More append', async () => {
+          await wait(1000);
+          let sawContinuous = false;
+          let recCount = 0;
+          function MockContRec() {
+            const idx = ++recCount;
+            this.continuous = false;
+            this.start = () => {
+              sawContinuous = this.continuous;
+              if (this.onstart) this.onstart();
+              if (this.onresult) {
+                if (idx === 1) {
+                  this.onresult({
+                    resultIndex: 0,
+                    results: [
+                      { isFinal: true, 0: { transcript: 'create a shoot project for Abel' } },
+                      { isFinal: false, 0: { transcript: 'about food' } }
+                    ]
+                  });
+                } else {
+                  this.onresult({
+                    resultIndex: 0,
+                    results: [
+                      { isFinal: true, 0: { transcript: 'tomorrow 5 reels' } }
+                    ]
+                  });
+                }
+              }
+            };
+            this.stop = () => { if (this.onend) this.onend(); };
+            this.abort = () => {};
+          }
+          const origStd = w.SpeechRecognition;
+          w.SpeechRecognition = MockContRec;
+          w.grantVoiceConsent();
+          try {
+            w.openVoiceSchedulerModal();
+            w.onMicButtonClick();
+            assert(sawContinuous === true, 'rec.continuous must be true');
+            assert(d.getElementById('voice-done-btn'), 'Done & Parse button missing');
+            w.finishVoiceListeningAndParse();
+            assert(d.getElementById('voice-confirm-company').value === 'Abel', 'missing Abel');
+            assert(d.getElementById('voice-confirm-title').value === 'Food Shoot', `interim dropped: title=${d.getElementById('voice-confirm-title').value}`);
+            await wait(1000);
+            w.continueVoiceListening();
+            w.finishVoiceListeningAndParse();
+            assert(Number(d.getElementById('voice-confirm-reels').value) === 5, `append failed: reels=${d.getElementById('voice-confirm-reels').value}`);
+            assert(d.getElementById('voice-confirm-date').value === '2026-12-30', `append failed: date=${d.getElementById('voice-confirm-date').value}`);
+            const discardBtn = [...d.querySelectorAll('#modal-card button')].find(b => /discard/i.test(b.textContent));
+            if (discardBtn) discardBtn.click();
+            w.closeModal();
+          } finally {
+            w.SpeechRecognition = origStd;
+          }
         });
 
         await test('integration: Schedule Block confirmation saves structured fields (company, category, notes)', () => {

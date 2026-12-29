@@ -8,9 +8,12 @@
   'use strict';
 
   const VOICE_CONSENT_KEY = 'se_voice_consent_v1';
-  const MAX_TRANSCRIPT_LEN = 600;
+  const GEMINI_KEY_STORAGE = 'se_gemini_api_key_v1';
+  const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1/interactions';
+  const GEMINI_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon'];
+  const MAX_TRANSCRIPT_LEN = 2000;
   const MAX_TITLE_LEN = 120;
-  const MAX_NOTES_LEN = 260;
+  const MAX_NOTES_LEN = 500;
 
   const VOICE_CONSENT_COPY = {
     title: 'Voice Input & Microphone Notice',
@@ -278,6 +281,66 @@
     return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
+  // Resolve conversational self-corrections like "make it 6 reels, no wait 5"
+  // or "for Abel, actually Nike" before clause extraction runs.
+  function applySelfCorrections(text, warnings) {
+    let out = String(text || '');
+    const cue = '(?:no\\s+wait|wait\\s+no|wait|actually|sorry|i\\s+mean|i\\s+meant|scratch\\s+that|make\\s+that|rather|change\\s+(?:it|that)\\s+to|instead\\s+make\\s+it)';
+    const dateTokAlt = '(?:day\\s+after\\s+tomorrow|tomorrow|today|tonight|sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)';
+
+    // 1. Reel count corrections ("make it 6 reels, no wait 5", "reels are 4, actually 5")
+    const reelCorr1 = new RegExp(`\\b(${NUM_TOKEN_ALT})\\s+reels?\\s*[,;.]?\\s*${cue}\\s+(${NUM_TOKEN_ALT})(?:\\s+reels?)?\\b`, 'gi');
+    out = out.replace(reelCorr1, (_, oldRaw, newRaw) => {
+      const a = parseSpokenNumber(oldRaw);
+      const b = parseSpokenNumber(newRaw);
+      if (b === null || b < 1) return _;
+      if (Array.isArray(warnings)) warnings.push(`Correction applied: ${a ?? oldRaw} → ${Math.round(b)} reels.`);
+      return `${Math.round(b)} reels`;
+    });
+    const reelCorr2 = new RegExp(`\\b(reels?\\s+(?:are|is|count|:|=)?\\s*)(${NUM_TOKEN_ALT})\\s*[,;.]?\\s*${cue}\\s+(${NUM_TOKEN_ALT})(?:\\s+reels?)?\\b`, 'gi');
+    out = out.replace(reelCorr2, (_, lead, oldRaw, newRaw) => {
+      const a = parseSpokenNumber(oldRaw);
+      const b = parseSpokenNumber(newRaw);
+      if (b === null || b < 1) return _;
+      if (Array.isArray(warnings)) warnings.push(`Correction applied: ${a ?? oldRaw} → ${Math.round(b)} reels.`);
+      return `reels ${Math.round(b)}`;
+    });
+
+    // 2. Time corrections ("at 5 pm, no wait 6 pm")
+    const timeCorr = new RegExp(`\\b(\\d{1,2}(?::\\d{2})?\\s*(?:am|pm))\\s*[,;.]?\\s*${cue}\\s+(\\d{1,2}(?::\\d{2})?\\s*(?:am|pm))\\b`, 'gi');
+    out = out.replace(timeCorr, (_, oldT, newT) => {
+      if (Array.isArray(warnings)) warnings.push(`Correction applied: ${oldT.trim()} → ${newT.trim()}.`);
+      return newT.trim();
+    });
+
+    // 3. Date corrections ("tomorrow, actually Friday")
+    const dateCorr = new RegExp(`\\b(${dateTokAlt})\\s*[,;.]?\\s*${cue}\\s+(?:on\\s+|for\\s+)?(${dateTokAlt})\\b`, 'gi');
+    out = out.replace(dateCorr, (_, oldD, newD) => {
+      if (Array.isArray(warnings)) warnings.push(`Correction applied: ${oldD.trim()} → ${newD.trim()}.`);
+      return newD.trim();
+    });
+
+    // 4. Company corrections ("for Abel, no wait Nike")
+    const compCorr = new RegExp(`\\b(for|with)\\s+([A-Za-z][A-Za-z0-9&'.-]*)\\s*[,;.]?\\s*${cue}\\s+(?:for\\s+|with\\s+)?([A-Za-z][A-Za-z0-9&'.-]*)\\b`, 'gi');
+    out = out.replace(compCorr, (full, prep, oldC, newC) => {
+      if (COMPANY_STOPWORDS.has(oldC.toLowerCase()) || COMPANY_STOPWORDS.has(newC.toLowerCase())) return full;
+      if (Array.isArray(warnings)) warnings.push(`Correction applied: ${oldC} → ${newC}.`);
+      return `${prep} ${newC}`;
+    });
+
+    // 5. Topic corrections ("about shoes, actually food")
+    const topicCorr = new RegExp(`\\b(about|regarding)\\s+([^,.;]+?)\\s*[,;.]?\\s*${cue}\\s+(?:about\\s+)?([^,.;]+?)(?=\\s*(?:,|\\.|\\band\\b|\\bfor\\b|\\bdeadline\\b|\\bstatus\\b|\\brate\\b|\\bnotes?\\b|\\bmake\\b|\\d+\\s+reels?\\b|$))`, 'gi');
+    out = out.replace(topicCorr, (_, prep, oldTopic, newTopic) => {
+      const cleanOld = oldTopic.trim();
+      const cleanNew = newTopic.trim();
+      if (!cleanNew || /^(?:make|set|put|keep|leave)\b/i.test(cleanNew)) return _;
+      if (Array.isArray(warnings)) warnings.push(`Correction applied: "${cleanOld}" → "${cleanNew}".`);
+      return `${prep} ${cleanNew}`;
+    });
+
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
   // --- Core Smart Conversational Parser ---
   function parseVoiceCommand(rawInput, referenceDate, options) {
     const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
@@ -318,13 +381,22 @@
       };
     }
 
-    // Normalize common Indian/UK/US STT quirks ("5.30 p.m." -> "5:30 pm", "it’s" -> "it's")
+    // Normalize common Indian/UK/US STT quirks ("5.30 p.m." -> "5:30 pm", "it’s" -> "it's"),
+    // resolve self-corrections ("make it 6 reels, no wait 5"), THEN strip hesitations.
     let work = rawTranscript
       .replace(/[’‘]/g, "'")
       .replace(/\b([ap])\.\s*m\.?/gi, (_, ap) => `${ap.toLowerCase()}m`)
       .replace(/\b(\d{1,2})\.(\d{2})\s*(am|pm)\b/gi, '$1:$2 $3')
+      .replace(/\s+/g, ' ')
       .replace(/[!?]+$/g, '')
       .replace(/\.+$/g, '')
+      .trim();
+
+    work = applySelfCorrections(work, warnings);
+
+    work = work
+      .replace(/\b(?:uh+|um+|er+|ah+|hmm+|what\s+(?:we|you)\s+(?:call|say)|you\s+know|i\s+mean)\b[,\s]*/gi, ' ')
+      .replace(/\s+/g, ' ')
       .trim();
 
     const originalNorm = work;
@@ -332,6 +404,7 @@
     // Detect Intent BEFORE stripping phrases
     const explicitProjectIntent =
       /\b(?:shoot\s+project|new\s+project|reel\s+project|video\s+project|project\s+(?:for|about|called|named)|(?:create|make|add|start|build|open)\s+(?:me\s+)?(?:a\s+|an\s+|new\s+)*(?:shoot\s+)?project|(?:create|make|add|book)\s+(?:me\s+)?(?:a\s+|an\s+|new\s+)*shoot\s+for)\b/i.test(originalNorm) ||
+      new RegExp(`\\b(?:make|create|add|start|set|change)\\s+(?:it\\s+|me\\s+|that\\s+)?${NUM_TOKEN_ALT}\\s+reels?\\b`, 'i').test(originalNorm) ||
       (/\breels?\b/i.test(originalNorm) && /\b(?:status|rate|per\s+reel|deadline|project|total\s+reels|reels?\s+(?:are|is|count)|number\s+of\s+reels)\b/i.test(originalNorm) && !/\b(?:schedule\s+(?:a\s+)?(?:block|call|slot|meeting)|from\s+\d+\s*(?:am|pm)?\s+to\s+\d+)\b/i.test(originalNorm));
 
     const explicitScheduleIntent = !explicitProjectIntent && (
@@ -668,6 +741,7 @@
     // 11. Strip conversational filler from remaining text to build clean short title
     let cleaned = work
       .replace(/,?\s*\band\s+(?:it'?s|that'?s|the|keep|leave|set|make|please)\b/gi, ' ')
+      .replace(/\b(?:i'?m\s+saying(?:\s+that)?|what\s+i\s+meant\s+to\s+say|kind\s+of|sort\s+of)\b/gi, ' ')
       .replace(/\b(?:it'?s\s+for|it'?s|that'?s|which\s+is|like\s+that|keep\s+it|keep\s+that|for\s+me|please|hey|hi|ok|okay|yo|actually|basically)\b/gi, ' ')
       .replace(/\b(?:i\s+want(?:\s+you)?\s+to|could\s+you|can\s+you|would\s+you)\b/gi, ' ')
       .replace(/\b(?:create\s+me|make\s+me|add\s+me|schedule\s+me|book\s+me|set\s+up)\b/gi, ' ')
@@ -738,8 +812,160 @@
       priority,
       notes: clampText(notes, MAX_NOTES_LEN),
       rawTranscript,
-      warnings
+      warnings,
+      parserSource: 'local'
     };
+  }
+
+  // --- Optional Personal Gemini API Key Parsing (Text-Only, Stateless store:false) ---
+  function extractInteractionJsonText(data) {
+    if (!data || typeof data !== 'object') return '';
+    if (typeof data.output_text === 'string' && data.output_text.trim()) return data.output_text.trim();
+    const steps = Array.isArray(data.steps) ? data.steps : [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const s = steps[i];
+      if (!s || s.type !== 'model_output' || !Array.isArray(s.content)) continue;
+      const texts = s.content.filter(c => c && c.type === 'text' && typeof c.text === 'string').map(c => c.text);
+      if (texts.length) return texts.join('').trim();
+    }
+    if (Array.isArray(data.outputs)) {
+      const texts = data.outputs.filter(o => o && o.type === 'text' && typeof o.text === 'string').map(o => o.text);
+      if (texts.length) return texts.join('').trim();
+    }
+    return '';
+  }
+
+  async function parseVoiceCommandWithGemini(rawInput, referenceDate, options) {
+    const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
+      ? new Date(referenceDate.getTime())
+      : new Date();
+    const opts = options && typeof options === 'object' ? options : {};
+    const apiKey = String(opts.apiKey || '').trim();
+    const model = GEMINI_MODELS.includes(opts.model) ? opts.model : 'gemini-helium';
+    const knownCompanies = Array.isArray(opts.knownCompanies) ? opts.knownCompanies.filter(Boolean).slice(0, 80) : [];
+    const defaultRate = Number.isFinite(Number(opts.defaultRate)) && Number(opts.defaultRate) > 0
+      ? Number(opts.defaultRate)
+      : 3500;
+    const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
+    const localFallback = () => parseVoiceCommand(rawTranscript, ref, { knownCompanies, defaultRate });
+
+    if (!rawTranscript || !apiKey) {
+      return localFallback();
+    }
+
+    const fetchFn = opts.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+    if (!fetchFn) {
+      const fb = localFallback();
+      fb.warnings.unshift('Browser fetch unavailable — used on-device parser.');
+      return fb;
+    }
+
+    const refIso = formatISODate(ref);
+    const refDay = DAY_NAMES_FULL[ref.getDay()];
+    const refTime = `${String(ref.getHours()).padStart(2, '0')}:${String(ref.getMinutes()).padStart(2, '0')}`;
+
+    const schema = {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['project', 'schedule', 'task'] },
+        title: { type: 'string' },
+        company: { type: 'string' },
+        date: { type: 'string' },
+        time: { type: ['string', 'null'] },
+        durationMins: { type: 'integer' },
+        category: { type: 'string', enum: VALID_SCHEDULE_CATS },
+        totalReels: { type: 'integer' },
+        completedReels: { type: 'integer' },
+        status: { type: 'string', enum: VALID_PROJECT_STATUSES },
+        ratePerReel: { type: 'number' },
+        priority: { type: 'string', enum: VALID_PRIORITIES },
+        recurrence: {
+          type: 'object',
+          properties: {
+            freq: { type: 'string', enum: VALID_FREQS },
+            interval: { type: 'integer' },
+            byDay: { type: 'array', items: { type: 'string', enum: DAY_CODES } }
+          },
+          required: ['freq', 'interval', 'byDay']
+        },
+        notes: { type: 'string' },
+        warnings: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['target', 'title', 'company', 'date', 'time', 'durationMins', 'category', 'totalReels', 'completedReels', 'status', 'ratePerReel', 'priority', 'recurrence', 'notes', 'warnings']
+    };
+
+    const sysPrompt = [
+      'You extract structured studio commands for SHADOW EDITS WORKFLOW (video editing & reel production OS).',
+      `Reference local date/time: ${refIso} (${refDay}), ${refTime}.`,
+      `Known saved companies: ${knownCompanies.length ? knownCompanies.join(', ') : '(none yet)'}.`,
+      `Default rate per reel: ${defaultRate}.`,
+      'Rules:',
+      '- Handle natural rambling speech, Hinglish, fillers ("uh", "um", "what we call"), and SELF-CORRECTIONS ("make it 6 reels, no wait 5" -> totalReels=5, "for Abel, actually Nike" -> company="Nike", and add a short warning noting the correction).',
+      '- NEVER put the whole spoken sentence in title. Keep title crisp (e.g., "Food Shoot", "Client Call", "Send raw footage").',
+      '- Choose target: "project" for shoot/reel projects or reel counts; "schedule" for timed calendar blocks/calls/editing slots; "task" for untimed reminders/to-dos.',
+      '- For "project", format topic cleanly (e.g., "food" -> "Food Shoot"). Ignore vague status phrases like "keep the status like that" (use "Not Started"). For reel ranges like "four or five", pick 5 and add a warning.',
+      '- Use YYYY-MM-DD for date and HH:MM (24h) or null for time. durationMins between 15 and 480. ratePerReel defaults to the default rate if omitted.',
+      '- For recurrence, use byDay codes SU/MO/TU/WE/TH/FR/SA when freq="weekly".'
+    ].join('\n');
+
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), Number(opts.timeoutMs) || 12000) : null;
+
+    try {
+      const resp = await fetchFn(GEMINI_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify({
+          model,
+          store: false,
+          system_instruction: sysPrompt,
+          input: rawTranscript,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema
+          }
+        })
+      });
+      if (!resp.ok) {
+        const fb = localFallback();
+        const reason = resp.status === 401 || resp.status === 403
+          ? `Gemini key rejected (HTTP ${resp.status})`
+          : resp.status === 429
+            ? 'Gemini rate limit reached (HTTP 429)'
+            : `Gemini returned HTTP ${resp.status}`;
+        fb.warnings.unshift(`${reason} — fell back to on-device parser.`);
+        return fb;
+      }
+      const data = await resp.json();
+      const jsonText = extractInteractionJsonText(data);
+      if (!jsonText) throw new Error('Empty Gemini response');
+      const cleanedJson = jsonText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+      const parsed = JSON.parse(cleanedJson);
+      const clean = sanitizeParsedTask({ ...parsed, rawTranscript });
+      const aiWarnings = Array.isArray(parsed.warnings)
+        ? parsed.warnings.map(w => clampText(w, 160)).filter(Boolean).slice(0, 4)
+        : [];
+      return {
+        ...clean,
+        warnings: aiWarnings,
+        parserSource: 'gemini',
+        parserModel: model
+      };
+    } catch (err) {
+      const fb = localFallback();
+      const isAbort = err && err.name === 'AbortError';
+      fb.warnings.unshift(isAbort
+        ? 'Gemini timed out — fell back to on-device parser.'
+        : 'Could not reach Gemini — fell back to on-device parser.');
+      return fb;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
   }
 
   function sanitizeParsedTask(input) {
@@ -960,6 +1186,9 @@
 
   global.VoiceScheduler = {
     VOICE_CONSENT_KEY,
+    GEMINI_KEY_STORAGE,
+    GEMINI_ENDPOINT,
+    GEMINI_MODELS,
     VOICE_CONSENT_COPY,
     MAX_TRANSCRIPT_LEN,
     MAX_TITLE_LEN,
@@ -979,7 +1208,9 @@
     normalizeProjectStatus,
     normalizeScheduleCategory,
     normalizeRecurrence,
+    applySelfCorrections,
     parseVoiceCommand,
+    parseVoiceCommandWithGemini,
     sanitizeParsedTask,
     doesRecurrenceMatchDate,
     recurrenceLabel,
