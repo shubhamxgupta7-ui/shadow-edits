@@ -10,7 +10,7 @@
   const VOICE_CONSENT_KEY = 'se_voice_consent_v1';
   const GEMINI_KEY_STORAGE = 'se_gemini_api_key_v1';
   const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1/interactions';
-  const GEMINI_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon'];
+  const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-helium', 'gemini-4-neon'];
   const MAX_TRANSCRIPT_LEN = 2000;
   const MAX_TITLE_LEN = 120;
   const MAX_NOTES_LEN = 500;
@@ -281,6 +281,114 @@
     return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
+  // Build matchable aliases from saved companies like "CORE (Abel)" -> ["CORE (Abel)", "CORE", "Abel"]
+  function buildCompanyAliasEntries(knownCompanies) {
+    const entries = [];
+    const seen = new Set();
+    const addAlias = (alias, canonical) => {
+      const a = String(alias || '').trim();
+      const key = a.toLowerCase();
+      if (!a || a.length < 2 || COMPANY_STOPWORDS.has(key) || seen.has(`${key}=>${canonical}`)) return;
+      seen.add(`${key}=>${canonical}`);
+      entries.push({ alias: a, key, canonical });
+    };
+    (Array.isArray(knownCompanies) ? knownCompanies : []).forEach(raw => {
+      const canonical = String(raw || '').trim();
+      if (!canonical) return;
+      addAlias(canonical, canonical);
+      const parenMatch = canonical.match(/^([^(]+?)\s*\(([^)]+)\)\s*$/);
+      if (parenMatch) {
+        addAlias(parenMatch[1], canonical);
+        addAlias(parenMatch[2], canonical);
+      }
+    });
+    // Sort longest alias first so "CORE (Abel)" wins over "CORE"
+    return entries.sort((a, b) => b.alias.length - a.alias.length);
+  }
+
+  function matchKnownCompany(rawText, knownCompanies) {
+    const entries = buildCompanyAliasEntries(knownCompanies);
+    const text = String(rawText || '');
+    for (const e of entries) {
+      const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegex(e.alias)}(?:'s)?(?![A-Za-z0-9])`, 'i');
+      if (re.test(text)) return e.canonical;
+    }
+    return '';
+  }
+
+  // Find distinct saved company mentions ordered by character offset
+  function findCompanyMentionsInText(text, knownCompanies) {
+    const entries = buildCompanyAliasEntries(knownCompanies);
+    const hits = [];
+    for (const e of entries) {
+      const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegex(e.alias)}(?:'s)?(?![A-Za-z0-9])`, 'gi');
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (hits.some(h => !(end <= h.start || start >= h.end))) continue;
+        hits.push({ start, end, canonical: e.canonical, raw: m[0] });
+      }
+    }
+    return hits.sort((a, b) => a.start - b.start);
+  }
+
+  // Split multi-company / multi-schedule commands into independent clauses
+  // without breaking single-item sentences like "for Abel, and it's about food, and it's for tomorrow".
+  function splitMultiVoiceCommands(rawInput, knownCompanies) {
+    const cleaned = clampText(rawInput, MAX_TRANSCRIPT_LEN).replace(/[’‘]/g, "'");
+    if (!cleaned) return [];
+
+    // Stage 1: explicit separators & multi-action cues
+    const connectorRe = /(?:\s*;\s*|(?:,\s*|\s+)(?:and\s+with\s+that\s+(?:also\s+)?|with\s+that\s+also\s+|and\s+also\s+|as\s+well\s+as\s+|along\s+with\s+that\s+|plus\s+(?:also\s+)?|separately\s+|and\s+then\s+|then\s+also\s+)(?=(?:schedule|add|create|make|book|remind|another|for|of|with|put|set)\b)|(?:,\s*|\s+)(?:and\s+)?also\s+(?=(?:schedule|add|create|make|book|remind|another|a\s+shoot|a\s+project|a\s+task|for\s+|of\s+|with\s+))|(?:,\s*|\s+)(?:and\s+)?(?=another\s+(?:schedule|project|shoot|task|block|reminder)\s+(?:for|of|with)\b))/i;
+
+    const rawParts = cleaned
+      .split(connectorRe)
+      .map(s => s.trim().replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, ''))
+      .filter(Boolean);
+
+    // Stage 2: if a single part still names 2+ distinct saved companies in separate clauses,
+    // split right before the next distinct company mention (only when actionable tokens exist in both halves)
+    const stage2 = [];
+    const actionableRe = /\b(?:reels?|tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|shoot|project|task|call|edit|editing|schedule|deliver|give|send)\b/i;
+
+    for (const part of rawParts) {
+      const mentions = findCompanyMentionsInText(part, knownCompanies);
+      const uniqueCanon = [...new Set(mentions.map(h => h.canonical))];
+      if (uniqueCanon.length < 2) {
+        stage2.push(part);
+        continue;
+      }
+      // Split right before each transition to a DIFFERENT canonical company
+      let sliceStart = 0;
+      let prevCanon = mentions[0].canonical;
+      const chunks = [];
+      for (let i = 1; i < mentions.length; i++) {
+        if (mentions[i].canonical === prevCanon) continue;
+        // Walk backwards over short lead words ("for", "of", "with", "schedule", "and", ",")
+        let cut = mentions[i].start;
+        const prefix = part.slice(sliceStart, cut);
+        const leadBack = prefix.match(/(?:,\s*|\s+)(?:and\s+)?(?:(?:also\s+)?(?:schedule|add|create|make|book|another\s+schedule|another\s+project|another\s+task)\s+)?(?:for|of|with)?\s*$/i);
+        if (leadBack) cut = sliceStart + prefix.length - leadBack[0].length;
+        const left = part.slice(sliceStart, cut).trim().replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '');
+        const right = part.slice(cut).trim().replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '');
+        if (left && right && actionableRe.test(left) && actionableRe.test(right)) {
+          chunks.push(left);
+          sliceStart = cut;
+          prevCanon = mentions[i].canonical;
+        }
+      }
+      const tail = part.slice(sliceStart).trim().replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '');
+      if (tail) chunks.push(tail);
+      chunks.forEach(c => stage2.push(c));
+    }
+
+    // Drop meta-only fragments like "I have registered two companies CORE and GROWING" when real actionable clauses exist
+    const filtered = stage2.filter(seg => actionableRe.test(seg) || seg.split(/\s+/).length >= 3);
+    const nonMeta = filtered.filter(seg => !/\b(?:have\s+registered|registered\s+two|two\s+companies)\b/i.test(seg) || /\b(?:reels?|tomorrow|today|\d{1,2}\s*(?:am|pm))\b/i.test(seg));
+    return nonMeta.length ? nonMeta : (stage2.length ? stage2 : [cleaned]);
+  }
+
   // Resolve conversational self-corrections like "make it 6 reels, no wait 5"
   // or "for Abel, actually Nike" before clause extraction runs.
   function applySelfCorrections(text, warnings) {
@@ -514,7 +622,7 @@
     if (totalReels === null) {
       const singleRe1 = new RegExp(`\\b(?:and\\s+)?(?:the\\s+)?(?:number\\s+of\\s+|total\\s+)?reels?(?:\\s*(?:are|is|count\\s+is|count|:|-|=)\\s*|\\s+)(${NUM_TOKEN_ALT})\\b`, 'i');
       const singleRe2 = new RegExp(`\\b(${NUM_TOKEN_ALT})\\s+(?:vertical\\s+|campaign\\s+|product\\s+|food\\s+|edit\\s+|total\\s+)?reels?\\b`, 'i');
-      const singleMatch = removeMatch(singleRe1) || (explicitProjectIntent ? removeMatch(singleRe2) : null);
+      const singleMatch = removeMatch(singleRe1) || ((explicitProjectIntent || explicitScheduleIntent || /\b(?:deliver|give|send|submit|shoot|edit)\b/i.test(originalNorm)) ? removeMatch(singleRe2) : null);
       if (singleMatch) {
         const n = parseSpokenNumber(singleMatch[1]);
         if (n !== null && n >= 1) totalReels = Math.min(200, Math.round(n));
@@ -680,16 +788,19 @@
       }
     }
 
-    // 9. Extract Company / Client
+    // 9. Extract Company / Client (supports saved company aliases like "CORE" -> "CORE (Abel)" and possessives like "CORE's")
     let company = '';
-    // First check exact match against user's existing saved companies
-    for (const kc of knownCompanies) {
-      const re = new RegExp(`\\b(?:for|with|client|company|brand|from)?\\s*(${escapeRegex(kc)})\\b`, 'i');
-      if (re.test(work) && (explicitProjectIntent || explicitScheduleIntent || /\b(?:for|with|client|company|brand)\s+/i.test(work.match(re)[0]))) {
-        const matchedStr = work.match(re)[0];
-        if (!/^remind\s+me\s+to\s+call/i.test(originalNorm) || /\b(?:for|with|client|company)\b/i.test(matchedStr)) {
+    const aliasEntries = buildCompanyAliasEntries(knownCompanies);
+    for (const entry of aliasEntries) {
+      const re = new RegExp(`(?:\\b(?:for|with|of|client|company|brand|from)\\s+)?(?<![A-Za-z0-9])${escapeRegex(entry.alias)}(?:'s)?(?![A-Za-z0-9])`, 'i');
+      const m = work.match(re);
+      if (!m) continue;
+      const hasLead = /\b(?:for|with|of|client|company|brand|from)\s+/i.test(m[0]);
+      const hasPossessive = /'s\b/i.test(m[0]);
+      if (explicitProjectIntent || explicitScheduleIntent || hasLead || hasPossessive) {
+        if (!/^remind\s+me\s+to\s+call/i.test(originalNorm) || /\b(?:for|with|client|company)\b/i.test(m[0])) {
           work = work.replace(re, ' ').replace(/\s+/g, ' ').trim();
-          company = kc;
+          company = entry.canonical;
           break;
         }
       }
@@ -741,12 +852,12 @@
     // 11. Strip conversational filler from remaining text to build clean short title
     let cleaned = work
       .replace(/,?\s*\band\s+(?:it'?s|that'?s|the|keep|leave|set|make|please)\b/gi, ' ')
-      .replace(/\b(?:i'?m\s+saying(?:\s+that)?|what\s+i\s+meant\s+to\s+say|kind\s+of|sort\s+of)\b/gi, ' ')
+      .replace(/\b(?:i'?m\s+saying(?:\s+that)?|what\s+i\s+meant\s+to\s+say|kind\s+of|sort\s+of|which\s+i\s+(?:have|need|want)\s+to\s+give|i\s+(?:have|need|want)\s+to\s+give|i\s+want\s+to|another\s+(?:schedule|project|task|block)?|alag\s+se|where)\b/gi, ' ')
       .replace(/\b(?:it'?s\s+for|it'?s|that'?s|which\s+is|like\s+that|keep\s+it|keep\s+that|for\s+me|please|hey|hi|ok|okay|yo|actually|basically)\b/gi, ' ')
       .replace(/\b(?:i\s+want(?:\s+you)?\s+to|could\s+you|can\s+you|would\s+you)\b/gi, ' ')
       .replace(/\b(?:create\s+me|make\s+me|add\s+me|schedule\s+me|book\s+me|set\s+up)\b/gi, ' ')
-      .replace(/^(?:remind\s+me\s+to|remind\s+me\s+about|remind\s+me|set\s+a?\s*reminder\s+(?:to|for)|add\s+a?\s*(?:new\s+)?(?:task|reminder|event|block)\s*(?:to|for)?|create\s+a?\s*(?:new\s+)?(?:shoot\s+)?(?:project|task|reminder|event|block)\s*(?:to|for)?|make\s+a?\s*(?:new\s+)?(?:shoot\s+)?(?:project|task|reminder|event|block)\s*(?:to|for)?|schedule\s+(?:a\s+|an\s+)?(?:time\s*block|block|slot)?\s*(?:for|to)?|book\s+(?:a\s+|an\s+)?|add|create|make|todo|to\s+do)\s*/i, '')
-      .replace(/\b(?:shoot\s+project|new\s+project|project|time\s*block|schedule\s+block)\b/gi, ' ')
+      .replace(/^(?:remind\s+me\s+to|remind\s+me\s+about|remind\s+me|set\s+a?\s*reminder\s+(?:to|for)|add\s+a?\s*(?:new\s+)?(?:task|reminder|event|block)\s*(?:to|for)?|create\s+a?\s*(?:new\s+)?(?:shoot\s+)?(?:project|task|reminder|event|block)\s*(?:to|for)?|make\s+a?\s*(?:new\s+)?(?:shoot\s+)?(?:project|task|reminder|event|block)\s*(?:to|for)?|schedule\s+(?:a\s+|an\s+|another\s+)?(?:time\s*block|block|slot|schedule)?\s*(?:for|to|of)?|book\s+(?:a\s+|an\s+)?|add|create|make|todo|to\s+do|schedule)\s*/i, '')
+      .replace(/\b(?:shoot\s+project|new\s+project|project|time\s*block|schedule\s+block|schedule)\b/gi, ' ')
       .replace(/\b(?:number\s+of|total\s+reels|reels\s+are|reels\s+is)\b/gi, ' ')
       .replace(/\b(?:deadline|due\s+date|due)\b/gi, ' ')
       .replace(/\s+(?:on|at|by|for|with|from|to|of|in|is|are|and|the|a|an|every|,|\.|:|-)+$/gi, '')
@@ -776,17 +887,20 @@
         warnings.push('No client name detected — please fill in Company.');
       }
     } else if (target === 'schedule') {
-      const rawTitle = cleaned || defaultTitleForCategory(detectedCategory) || topic || '';
+      const reelFallbackTitle = totalReels !== null ? `${totalReels} ${totalReels === 1 ? 'Reel' : 'Reels'} Delivery` : '';
+      const rawTitle = cleaned || reelFallbackTitle || defaultTitleForCategory(detectedCategory) || topic || '';
       const formattedTitle = rawTitle.toLowerCase() === detectedCategory.toLowerCase()
         ? detectedCategory
         : capitalizeFirst(rawTitle);
       title = clampText(formattedTitle, MAX_TITLE_LEN);
       if (topic && !notes) notes = capitalizeFirst(clampText(topic, MAX_NOTES_LEN));
       else if (topic && notes) notes = clampText(`${capitalizeFirst(topic)} · ${notes}`, MAX_NOTES_LEN);
+      if (!notes && totalReels !== null && reelFallbackTitle && cleaned) notes = `${totalReels} reels`;
       if (!title) warnings.push('Task title looks empty — please edit before saving.');
       if (!time) warnings.push('No time detected — pick a start time or switch to Task.');
     } else {
-      const merged = [cleaned, topic].filter(Boolean).join(' — ');
+      const reelFallbackTitle = totalReels !== null ? `${totalReels} ${totalReels === 1 ? 'Reel' : 'Reels'} Delivery` : '';
+      const merged = [cleaned, topic].filter(Boolean).join(' — ') || reelFallbackTitle;
       title = clampText(capitalizeFirst(merged), MAX_TITLE_LEN);
       if (!title) warnings.push('Task title looks empty — please type or re-record before saving.');
       if (!time) warnings.push('No time detected — pick a time or save as a task without a time slot.');
@@ -817,7 +931,59 @@
     };
   }
 
-  // --- Optional Personal Gemini API Key Parsing (Text-Only, Stateless store:false) ---
+  // Multi-item local parser: splits multi-company / multi-schedule commands into separate editable drafts
+  function parseVoiceCommands(rawInput, referenceDate, options) {
+    const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
+      ? new Date(referenceDate.getTime())
+      : new Date();
+    const opts = options && typeof options === 'object' ? options : {};
+    const knownCompanies = Array.isArray(opts.knownCompanies) ? opts.knownCompanies.filter(Boolean) : [];
+    const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
+    const parts = splitMultiVoiceCommands(rawTranscript, knownCompanies);
+
+    if (parts.length <= 1) {
+      const single = parseVoiceCommand(rawTranscript, ref, opts);
+      return { items: [single], rawTranscript, parserSource: 'local', warnings: single.warnings };
+    }
+
+    const explicitDateRe = /\b(?:today|tomorrow|tonight|day\s+after\s+tomorrow|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}|in\s+\d+\s+(?:day|week)s?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))\b/i;
+    let sharedDate = null;
+    let sharedTarget = null;
+    const items = parts.map((part, idx) => {
+      const parsed = parseVoiceCommand(part, ref, opts);
+      const hasDate = explicitDateRe.test(part);
+      if (idx === 0) {
+        if (hasDate) sharedDate = parsed.date;
+        sharedTarget = parsed.target;
+      } else {
+        if (!hasDate && sharedDate) {
+          parsed.date = sharedDate;
+          parsed.deadline = sharedDate;
+        } else if (hasDate && !sharedDate) {
+          sharedDate = parsed.date;
+        }
+        if (sharedTarget === 'schedule' && parsed.target === 'task' && /\b(?:another|also|schedule|reels?)\b/i.test(part)) {
+          parsed.target = 'schedule';
+        }
+      }
+      return {
+        ...parsed,
+        rawTranscript
+      };
+    });
+
+    // If any clause failed to produce a real company OR title (e.g., pure intro noise), drop it only when valid items exist
+    const cleanItems = items.filter(it => it.title || it.company);
+    const finalItems = cleanItems.length ? cleanItems : items;
+    return {
+      items: finalItems.slice(0, 12),
+      rawTranscript,
+      parserSource: 'local',
+      warnings: finalItems.length > 1 ? [`Split into ${finalItems.length} separate items — review each card before saving.`] : (finalItems[0]?.warnings || [])
+    };
+  }
+
+  // --- Optional Personal Gemini API Key Parsing (Text-Only, Multi-Item, Stateless store:false) ---
   function extractInteractionJsonText(data) {
     if (!data || typeof data !== 'object') return '';
     if (typeof data.output_text === 'string' && data.output_text.trim()) return data.output_text.trim();
@@ -835,19 +1001,19 @@
     return '';
   }
 
-  async function parseVoiceCommandWithGemini(rawInput, referenceDate, options) {
+  async function parseVoiceCommandsWithGemini(rawInput, referenceDate, options) {
     const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
       ? new Date(referenceDate.getTime())
       : new Date();
     const opts = options && typeof options === 'object' ? options : {};
     const apiKey = String(opts.apiKey || '').trim();
-    const model = GEMINI_MODELS.includes(opts.model) ? opts.model : 'gemini-helium';
+    const model = GEMINI_MODELS.includes(opts.model) ? opts.model : 'gemini-3.5-flash-lite';
     const knownCompanies = Array.isArray(opts.knownCompanies) ? opts.knownCompanies.filter(Boolean).slice(0, 80) : [];
     const defaultRate = Number.isFinite(Number(opts.defaultRate)) && Number(opts.defaultRate) > 0
       ? Number(opts.defaultRate)
       : 3500;
     const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
-    const localFallback = () => parseVoiceCommand(rawTranscript, ref, { knownCompanies, defaultRate });
+    const localFallback = () => parseVoiceCommands(rawTranscript, ref, { knownCompanies, defaultRate });
 
     if (!rawTranscript || !apiKey) {
       return localFallback();
@@ -857,6 +1023,7 @@
     if (!fetchFn) {
       const fb = localFallback();
       fb.warnings.unshift('Browser fetch unavailable — used on-device parser.');
+      if (fb.items[0]) fb.items[0].warnings.unshift('Browser fetch unavailable — used on-device parser.');
       return fb;
     }
 
@@ -864,7 +1031,7 @@
     const refDay = DAY_NAMES_FULL[ref.getDay()];
     const refTime = `${String(ref.getHours()).padStart(2, '0')}:${String(ref.getMinutes()).padStart(2, '0')}`;
 
-    const schema = {
+    const itemSchema = {
       type: 'object',
       properties: {
         target: { type: 'string', enum: ['project', 'schedule', 'task'] },
@@ -894,22 +1061,34 @@
       required: ['target', 'title', 'company', 'date', 'time', 'durationMins', 'category', 'totalReels', 'completedReels', 'status', 'ratePerReel', 'priority', 'recurrence', 'notes', 'warnings']
     };
 
+    const schema = {
+      type: 'object',
+      properties: {
+        items: { type: 'array', items: itemSchema },
+        globalWarnings: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['items', 'globalWarnings']
+    };
+
     const sysPrompt = [
       'You extract structured studio commands for SHADOW EDITS WORKFLOW (video editing & reel production OS).',
       `Reference local date/time: ${refIso} (${refDay}), ${refTime}.`,
       `Known saved companies: ${knownCompanies.length ? knownCompanies.join(', ') : '(none yet)'}.`,
       `Default rate per reel: ${defaultRate}.`,
       'Rules:',
+      '- CRITICAL MULTI-ITEM RULE: Whenever the user mentions TWO or more separate companies, separate schedules, separate shoot projects, or separate tasks in one message (for example: "Schedule me CORE\'s two reels for tomorrow, and with that also schedule another schedule of GROWING where three reels I want to give"), ALWAYS return SEPARATE entries in `items` — one per company / deliverable! NEVER combine two companies into a single item. Phrases like "alag se", "separately", "also", "and with that", "another schedule" ALWAYS mean separate entries in `items`.',
+      '- COMPANY ALIAS RULE: If the user says a short name or contact name in parentheses for a known company (e.g. "CORE" or "Abel" for "CORE (Abel)", "GROWING" or "Jowin" for "Growing (Jowin)"), ALWAYS output the exact saved company name from the list above.',
       '- Handle natural rambling speech, Hinglish, fillers ("uh", "um", "what we call"), and SELF-CORRECTIONS ("make it 6 reels, no wait 5" -> totalReels=5, "for Abel, actually Nike" -> company="Nike", and add a short warning noting the correction).',
-      '- NEVER put the whole spoken sentence in title. Keep title crisp (e.g., "Food Shoot", "Client Call", "Send raw footage").',
-      '- Choose target: "project" for shoot/reel projects or reel counts; "schedule" for timed calendar blocks/calls/editing slots; "task" for untimed reminders/to-dos.',
+      '- NEVER put the whole spoken sentence in title. Keep title crisp (e.g., "2 Reels Delivery", "Food Shoot", "Client Call", "Send raw footage").',
+      '- Choose target: "project" for shoot/reel projects; "schedule" for scheduled calendar blocks/calls/editing/delivery slots; "task" for untimed reminders/to-dos. If a scheduled item has no clock time spoken, set time=null and add a brief warning asking to pick a time or switch to Task.',
+      '- If a second item omits a date (e.g. "CORE\'s 2 reels tomorrow and also GROWING 3 reels"), inherit the shared date from the first item.',
       '- For "project", format topic cleanly (e.g., "food" -> "Food Shoot"). Ignore vague status phrases like "keep the status like that" (use "Not Started"). For reel ranges like "four or five", pick 5 and add a warning.',
       '- Use YYYY-MM-DD for date and HH:MM (24h) or null for time. durationMins between 15 and 480. ratePerReel defaults to the default rate if omitted.',
       '- For recurrence, use byDay codes SU/MO/TU/WE/TH/FR/SA when freq="weekly".'
     ].join('\n');
 
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), Number(opts.timeoutMs) || 12000) : null;
+    const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), Number(opts.timeoutMs) || 15000) : null;
 
     try {
       const resp = await fetchFn(GEMINI_ENDPOINT, {
@@ -938,7 +1117,9 @@
           : resp.status === 429
             ? 'Gemini rate limit reached (HTTP 429)'
             : `Gemini returned HTTP ${resp.status}`;
-        fb.warnings.unshift(`${reason} — fell back to on-device parser.`);
+        const msg = `${reason} — fell back to on-device parser.`;
+        fb.warnings.unshift(msg);
+        if (fb.items[0]) fb.items[0].warnings.unshift(msg);
         return fb;
       }
       const data = await resp.json();
@@ -946,26 +1127,54 @@
       if (!jsonText) throw new Error('Empty Gemini response');
       const cleanedJson = jsonText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
       const parsed = JSON.parse(cleanedJson);
-      const clean = sanitizeParsedTask({ ...parsed, rawTranscript });
-      const aiWarnings = Array.isArray(parsed.warnings)
-        ? parsed.warnings.map(w => clampText(w, 160)).filter(Boolean).slice(0, 4)
+      const rawItems = Array.isArray(parsed.items) && parsed.items.length
+        ? parsed.items
+        : (parsed && typeof parsed === 'object' && parsed.title ? [parsed] : []);
+      if (!rawItems.length) throw new Error('No items in Gemini response');
+
+      const items = rawItems.slice(0, 12).map(it => {
+        const clean = sanitizeParsedTask({ ...it, rawTranscript });
+        const matched = knownCompanies.length ? matchKnownCompany(clean.company, knownCompanies) : '';
+        if (matched) clean.company = matched;
+        const aiWarnings = Array.isArray(it.warnings)
+          ? it.warnings.map(w => clampText(w, 160)).filter(Boolean).slice(0, 4)
+          : [];
+        return {
+          ...clean,
+          warnings: aiWarnings,
+          parserSource: 'gemini',
+          parserModel: model
+        };
+      });
+
+      const globalWarnings = Array.isArray(parsed.globalWarnings)
+        ? parsed.globalWarnings.map(w => clampText(w, 160)).filter(Boolean).slice(0, 4)
         : [];
       return {
-        ...clean,
-        warnings: aiWarnings,
+        items,
+        rawTranscript,
         parserSource: 'gemini',
-        parserModel: model
+        parserModel: model,
+        warnings: globalWarnings
       };
     } catch (err) {
       const fb = localFallback();
       const isAbort = err && err.name === 'AbortError';
-      fb.warnings.unshift(isAbort
+      const msg = isAbort
         ? 'Gemini timed out — fell back to on-device parser.'
-        : 'Could not reach Gemini — fell back to on-device parser.');
+        : 'Could not reach Gemini — fell back to on-device parser.';
+      fb.warnings.unshift(msg);
+      if (fb.items[0]) fb.items[0].warnings.unshift(msg);
       return fb;
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
+  }
+
+  async function parseVoiceCommandWithGemini(rawInput, referenceDate, options) {
+    const res = await parseVoiceCommandsWithGemini(rawInput, referenceDate, options);
+    const first = res.items[0] || parseVoiceCommand(rawInput, referenceDate, options);
+    return { ...first, items: res.items, globalWarnings: res.warnings };
   }
 
   function sanitizeParsedTask(input) {
@@ -1209,8 +1418,13 @@
     normalizeScheduleCategory,
     normalizeRecurrence,
     applySelfCorrections,
+    buildCompanyAliasEntries,
+    matchKnownCompany,
+    splitMultiVoiceCommands,
     parseVoiceCommand,
+    parseVoiceCommands,
     parseVoiceCommandWithGemini,
+    parseVoiceCommandsWithGemini,
     sanitizeParsedTask,
     doesRecurrenceMatchDate,
     recurrenceLabel,

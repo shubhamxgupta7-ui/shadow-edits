@@ -219,6 +219,75 @@
           assert(res.warnings.some(w => /401/.test(w)), `missing 401 warning: ${JSON.stringify(res.warnings)}`);
         });
 
+        // --- 1C. MULTI-COMPANY / MULTI-SCHEDULE SPLITTING TESTS ---
+        await test('company alias: matches "CORE" -> "CORE (Abel)" and "GROWING" -> "Growing (Jowin)"', () => {
+          const known = ['CORE (Abel)', 'Growing (Jowin)', 'Vfx'];
+          assert(VS.matchKnownCompany("CORE's two reels", known) === 'CORE (Abel)', 'CORE alias failed');
+          assert(VS.matchKnownCompany('schedule Abel tomorrow', known) === 'CORE (Abel)', 'Abel alias failed');
+          assert(VS.matchKnownCompany('GROWING where three reels', known) === 'Growing (Jowin)', 'GROWING alias failed');
+        });
+
+        await test('multi (local): user exact CORE + GROWING example splits into 2 separate cards', () => {
+          const known = ['CORE (Abel)', 'Growing (Jowin)', 'Vfx'];
+          const cmd = "Schedule me CORE's two reels for tomorrow, which I have to give, and with that also schedule another schedule of GROWING where three reels I want to give";
+          const res = VS.parseVoiceCommands(cmd, ref, { knownCompanies: known });
+          assert(res.items.length === 2, `expected 2 separate items, got ${res.items.length}: ${JSON.stringify(res.items)}`);
+          assert(res.items[0].company === 'CORE (Abel)', `item0 company=${res.items[0].company}`);
+          assert(res.items[0].totalReels === 2, `item0 reels=${res.items[0].totalReels}`);
+          assert(res.items[0].date === '2026-12-30', `item0 date=${res.items[0].date}`);
+          assert(res.items[1].company === 'Growing (Jowin)', `item1 company=${res.items[1].company}`);
+          assert(res.items[1].totalReels === 3, `item1 reels=${res.items[1].totalReels}`);
+          assert(res.items[1].date === '2026-12-30', `item1 date inherited=${res.items[1].date}`);
+        });
+
+        await test('multi (local): single Abel food shoot sentence stays 1 item (never over-splits)', () => {
+          const res = VS.parseVoiceCommands(
+            "Create me a shoot project for Abel, and it's about food, and it's for tomorrow, and the reels are four or five, and keep the status like that",
+            ref,
+            { knownCompanies: ['CORE (Abel)', 'Growing (Jowin)'] }
+          );
+          assert(res.items.length === 1, `should stay 1 item, got ${res.items.length}`);
+          assert(res.items[0].company === 'CORE (Abel)', `company=${res.items[0].company}`);
+          assert(res.items[0].totalReels === 5, `reels=${res.items[0].totalReels}`);
+        });
+
+        await test('multi (gemini): returns separate sanitized items & maps short aliases to saved companies', async () => {
+          const mockMultiFetch = async () => ({
+            ok: true,
+            json: async () => ({
+              steps: [{
+                type: 'model_output',
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    items: [
+                      {
+                        target: 'schedule', title: '2 Reels Delivery', company: 'CORE', date: '2026-12-30', time: '10:00', durationMins: 60,
+                        category: 'Review / Export', totalReels: 2, completedReels: 0, status: 'Not Started', ratePerReel: 3500, priority: 'High',
+                        recurrence: { freq: 'none', interval: 1, byDay: [] }, notes: 'Deliver 2 reels', warnings: []
+                      },
+                      {
+                        target: 'schedule', title: '3 Reels Delivery', company: 'GROWING', date: '2026-12-30', time: '12:00', durationMins: 60,
+                        category: 'Review / Export', totalReels: 3, completedReels: 0, status: 'Not Started', ratePerReel: 3500, priority: 'Medium',
+                        recurrence: { freq: 'none', interval: 1, byDay: [] }, notes: 'Deliver 3 reels', warnings: []
+                      }
+                    ],
+                    globalWarnings: []
+                  })
+                }]
+              }]
+            })
+          });
+          const res = await VS.parseVoiceCommandsWithGemini(
+            "Schedule me CORE's two reels for tomorrow and also GROWING three reels",
+            ref,
+            { apiKey: 'AIzaTestMulti', model: 'gemini-3.5-flash-lite', knownCompanies: ['CORE (Abel)', 'Growing (Jowin)'], fetchImpl: mockMultiFetch }
+          );
+          assert(res.parserSource === 'gemini' && res.items.length === 2, `bad multi gemini: ${JSON.stringify(res)}`);
+          assert(res.items[0].company === 'CORE (Abel)' && res.items[0].time === '10:00', `item0=${JSON.stringify(res.items[0])}`);
+          assert(res.items[1].company === 'Growing (Jowin)' && res.items[1].time === '12:00', `item1=${JSON.stringify(res.items[1])}`);
+        });
+
         // --- 1B. SMART CONVERSATIONAL EXTRACTION TESTS ---
         await test('parse (project): exact Abel food shoot example', () => {
           const p = VS.parseVoiceCommand(
@@ -585,6 +654,35 @@
           assert(!w.hasGeminiKey(), 'Gemini key not cleared on Delete All My Data');
         });
 
+        await test('integration: MULTI-ITEM confirmation saves CORE and GROWING separately into company task groups / schedules', () => {
+          w.localStorage.clear();
+          w.applyRemoteState({
+            companies: [
+              { id: 'c1', name: 'CORE (Abel)', contact: 'Abel', email: '', phone: '' },
+              { id: 'c2', name: 'Growing (Jowin)', contact: 'Jowin', email: '', phone: '' }
+            ],
+            projects: [], tasks: [], schedules: [], invoices: [], transactions: []
+          }, true);
+          w.openVoiceSchedulerModal();
+          const inp = d.getElementById('voice-text-fallback-input');
+          inp.value = "Schedule me CORE's two reels for tomorrow, which I have to give, and with that also schedule another schedule of GROWING where three reels I want to give";
+          w.parseTypedVoiceCommand({ preventDefault() {} });
+          assert(d.getElementById('vc-company-0') && d.getElementById('vc-company-1'), 'multi-item cards not rendered');
+          assert(d.getElementById('vc-company-0').value === 'CORE (Abel)', `card0 company=${d.getElementById('vc-company-0').value}`);
+          assert(d.getElementById('vc-company-1').value === 'Growing (Jowin)', `card1 company=${d.getElementById('vc-company-1').value}`);
+          assert(d.getElementById('voice-save-all-btn'), 'Confirm & Save All button missing');
+          // Assign times to both so they save into Calendar & Schedule separately
+          w.setVoiceDraftField('time', '10:00', 0);
+          w.setVoiceDraftField('time', '14:00', 1);
+          w.confirmSaveVoiceDraft({ preventDefault() {} });
+          const st = w.getCurrentState();
+          assert(st.schedules.length === 2, `expected 2 separate schedule blocks, got ${st.schedules.length}`);
+          assert(st.schedules.some(b => b.company === 'CORE (Abel)' && b.startTime === '10:00'), 'CORE schedule missing');
+          assert(st.schedules.some(b => b.company === 'Growing (Jowin)' && b.startTime === '14:00'), 'GROWING schedule missing');
+          assert(d.getElementById('modal-card').textContent.includes('Saved 2 Separate Items'), 'saved multi summary missing');
+          w.closeModal();
+        });
+
         await test('integration: accessibility ARIA labels & Privacy Policy draft link present', () => {
           const micBtn = d.getElementById('header-voice-btn');
           assert(micBtn && micBtn.getAttribute('aria-label'), 'header mic button missing aria-label');
@@ -667,11 +765,13 @@
             w.continueVoiceListening();
             w.finishVoiceListeningAndParse();
             assert(Number(d.getElementById('voice-confirm-reels').value) === 5, `append failed: reels=${d.getElementById('voice-confirm-reels').value}`);
-            assert(d.getElementById('voice-confirm-date').value === '2026-12-30', `append failed: date=${d.getElementById('voice-confirm-date').value}`);
+            const tom = new Date(); tom.setDate(tom.getDate() + 1);
+            const expectedTom = `${tom.getFullYear()}-${String(tom.getMonth() + 1).padStart(2, '0')}-${String(tom.getDate()).padStart(2, '0')}`;
+            assert(d.getElementById('voice-confirm-date').value === expectedTom, `append failed: date=${d.getElementById('voice-confirm-date').value} expected=${expectedTom}`);
+          } finally {
             const discardBtn = [...d.querySelectorAll('#modal-card button')].find(b => /discard/i.test(b.textContent));
             if (discardBtn) discardBtn.click();
             w.closeModal();
-          } finally {
             w.SpeechRecognition = origStd;
           }
         });

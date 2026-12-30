@@ -1326,7 +1326,7 @@
         invoiceShowStamp: true,
         voiceLang: 'en-IN',
         voiceAiEnabled: false,
-        voiceAiModel: 'gemini-helium',
+        voiceAiModel: 'gemini-3.5-flash-lite',
         bankName: '',
         accountNo: '',
         ifsc: '',
@@ -5335,7 +5335,7 @@
                 <div class="sm:col-span-3">
                   <label class="studio-label" for="settings-gemini-model">Model</label>
                   <select id="settings-gemini-model" onchange="state.settings.voiceAiModel=this.value; saveState(false); toast('Gemini model updated');" class="studio-input font-mono text-xs">
-                    ${VoiceScheduler.GEMINI_MODELS.map(m => `<option value="${m}" ${(s.voiceAiModel || 'gemini-helium') === m ? 'selected' : ''}>${m}</option>`).join('')}
+                    ${VoiceScheduler.GEMINI_MODELS.map(m => `<option value="${m}" ${(s.voiceAiModel || 'gemini-3.5-flash-lite') === m ? 'selected' : ''}>${m}</option>`).join('')}
                   </select>
                 </div>
                 <div class="sm:col-span-3 flex gap-1.5">
@@ -5897,9 +5897,61 @@
       errorMsg: '',
       showFallback: false,
       draft: null,
+      drafts: [],
+      draftWarnings: [],
+      draftMeta: null,
       lastSavedTask: null,
+      lastSavedTasks: [],
       allowStart: VoiceScheduler.createRateLimiter(800)
     };
+
+    function setVoiceDraftItems(items, meta, globalWarnings) {
+      const list = Array.isArray(items) ? items : [];
+      voiceUI.drafts = list;
+      voiceUI.draft = list[0] || null;
+      voiceUI.draftMeta = meta || null;
+      voiceUI.draftWarnings = Array.isArray(globalWarnings) ? globalWarnings : [];
+    }
+    function clearVoiceDrafts() {
+      voiceUI.drafts = [];
+      voiceUI.draft = null;
+      voiceUI.draftMeta = null;
+      voiceUI.draftWarnings = [];
+    }
+    function removeVoiceDraftItem(idx) {
+      voiceUI.drafts.splice(idx, 1);
+      voiceUI.draft = voiceUI.drafts[0] || null;
+      renderVoiceModalBody();
+    }
+    function addBlankVoiceDraftItem() {
+      const ref = voiceUI.drafts[0] || {};
+      const blank = {
+        target: ref.target === 'project' ? 'project' : (ref.time ? 'schedule' : 'task'),
+        title: '',
+        projectName: '',
+        company: '',
+        date: ref.date || todayISO(),
+        deadline: ref.date || todayISO(),
+        time: null,
+        durationMins: 60,
+        category: 'Editing',
+        totalReels: 1,
+        completedReels: 0,
+        status: 'Not Started',
+        ratePerReel: Number(state.settings.defaultRate) || 3500,
+        autoCreateTasks: true,
+        recurrence: { freq: 'none', interval: 1, byDay: [] },
+        priority: 'Medium',
+        notes: '',
+        rawTranscript: ref.rawTranscript || '',
+        warnings: [],
+        parserSource: ref.parserSource || 'local',
+        parserModel: ref.parserModel || ''
+      };
+      voiceUI.drafts.push(blank);
+      voiceUI.draft = voiceUI.drafts[0] || null;
+      renderVoiceModalBody();
+    }
 
     // Personal Gemini API key stays strictly outside `state` so exports and Gist sync never include it.
     function getGeminiApiKey() {
@@ -5954,7 +6006,7 @@
       const res = await VoiceScheduler.parseVoiceCommandWithGemini(
         'create a shoot project for Abel about food make it 6 reels, no wait 5, tomorrow',
         todayDate(),
-        { apiKey: key, model: state.settings.voiceAiModel || 'gemini-helium', knownCompanies: getVoiceParseOptions().knownCompanies, defaultRate: getVoiceParseOptions().defaultRate }
+        { apiKey: key, model: state.settings.voiceAiModel || 'gemini-3.5-flash-lite', knownCompanies: getVoiceParseOptions().knownCompanies, defaultRate: getVoiceParseOptions().defaultRate }
       );
       if (!statusEl) return;
       if (res.parserSource === 'gemini') {
@@ -6022,6 +6074,7 @@
       voiceUI.errorMsg = '';
       voiceUI.interimText = '';
       voiceUI.lastSavedTask = null;
+      voiceUI.lastSavedTasks = [];
       const ctor = VoiceScheduler.getSpeechRecognitionCtor();
       const secure = VoiceScheduler.isSecureOriginForMic();
       voiceUI.showFallback = !ctor || !secure;
@@ -6138,8 +6191,9 @@
       voiceUI.sessionBaseText = VoiceScheduler.clampText(appendFrom, VoiceScheduler.MAX_TRANSCRIPT_LEN);
       voiceUI.finalText = voiceUI.sessionBaseText;
       voiceUI.userStopped = false;
-      voiceUI.draft = null;
+      clearVoiceDrafts();
       voiceUI.lastSavedTask = null;
+      voiceUI.lastSavedTasks = [];
 
       let rec;
       try {
@@ -6276,21 +6330,26 @@
       const aiKey = state.settings.voiceAiEnabled ? getGeminiApiKey() : '';
       if (!aiKey) {
         voiceUI.isParsing = false;
-        voiceUI.draft = VoiceScheduler.parseVoiceCommand(raw, todayDate(), getVoiceParseOptions());
+        const multi = VoiceScheduler.parseVoiceCommands(raw, todayDate(), getVoiceParseOptions());
+        setVoiceDraftItems(multi.items, { rawTranscript: multi.rawTranscript, parserSource: 'local', parserModel: '' }, multi.items.length > 1 ? multi.warnings : []);
         renderVoiceModalBody();
         return;
       }
       voiceUI.isParsing = true;
-      voiceUI.draft = null;
+      clearVoiceDrafts();
       renderVoiceModalBody();
-      VoiceScheduler.parseVoiceCommandWithGemini(raw, todayDate(), {
+      VoiceScheduler.parseVoiceCommandsWithGemini(raw, todayDate(), {
         ...getVoiceParseOptions(),
         apiKey: aiKey,
-        model: state.settings.voiceAiModel || 'gemini-helium'
-      }).then(parsed => {
+        model: state.settings.voiceAiModel || 'gemini-3.5-flash-lite'
+      }).then(multi => {
         if (voiceUI.parseSeq !== seq) return;
         voiceUI.isParsing = false;
-        voiceUI.draft = parsed;
+        setVoiceDraftItems(
+          multi.items,
+          { rawTranscript: multi.rawTranscript, parserSource: multi.parserSource, parserModel: multi.parserModel || '' },
+          multi.items.length > 1 ? multi.warnings : []
+        );
         renderVoiceModalBody();
       });
     }
@@ -6300,7 +6359,7 @@
       const inp = document.getElementById('voice-text-fallback-input');
       const raw = VoiceScheduler.clampText(inp ? inp.value : '', VoiceScheduler.MAX_TRANSCRIPT_LEN);
       if (!raw) {
-        voiceUI.errorMsg = 'Please type a command like "Create a shoot project for Abel about food for tomorrow, 4 or 5 reels".';
+        voiceUI.errorMsg = 'Please type a command like "Schedule CORE\'s 2 reels tomorrow and also schedule GROWING 3 reels".';
         renderVoiceModalBody();
         return;
       }
@@ -6310,59 +6369,48 @@
       runSmartVoiceParse(raw);
     }
 
-    function setVoiceDraftField(field, value) {
-      if (!voiceUI.draft) return;
+    function setVoiceDraftField(field, value, idx = 0) {
+      const targetDraft = voiceUI.drafts[idx] || (idx === 0 ? voiceUI.draft : null);
+      if (!targetDraft) return;
       if (field === 'freq') {
         if (value === 'weekdays') {
-          voiceUI.draft.recurrence = { freq: 'weekly', interval: 1, byDay: ['MO', 'TU', 'WE', 'TH', 'FR'] };
+          targetDraft.recurrence = { freq: 'weekly', interval: 1, byDay: ['MO', 'TU', 'WE', 'TH', 'FR'] };
         } else if (value === 'weekly') {
-          const anchor = voiceUI.draft.date ? isoToLocalDate(voiceUI.draft.date) : todayDate();
+          const anchor = targetDraft.date ? isoToLocalDate(targetDraft.date) : todayDate();
           const dayCode = VoiceScheduler.DAY_CODES[anchor.getDay()];
-          voiceUI.draft.recurrence = { freq: 'weekly', interval: 1, byDay: [dayCode] };
+          targetDraft.recurrence = { freq: 'weekly', interval: 1, byDay: [dayCode] };
         } else {
-          voiceUI.draft.recurrence = { freq: value, interval: 1, byDay: [] };
+          targetDraft.recurrence = { freq: value, interval: 1, byDay: [] };
         }
         renderVoiceModalBody();
         return;
       }
       if (field === 'date' || field === 'deadline') {
-        voiceUI.draft.date = value;
-        voiceUI.draft.deadline = value;
+        targetDraft.date = value;
+        targetDraft.deadline = value;
         return;
       }
       if (field === 'title' || field === 'projectName') {
-        voiceUI.draft.title = value;
-        voiceUI.draft.projectName = value;
+        targetDraft.title = value;
+        targetDraft.projectName = value;
         return;
       }
-      voiceUI.draft[field] = value;
+      targetDraft[field] = value;
       if (field === 'target') renderVoiceModalBody();
     }
 
-    function toggleVoiceDraftDay(code) {
-      if (!voiceUI.draft) return;
-      const set = new Set(voiceUI.draft.recurrence.byDay || []);
+    function toggleVoiceDraftDay(code, idx = 0) {
+      const targetDraft = voiceUI.drafts[idx] || (idx === 0 ? voiceUI.draft : null);
+      if (!targetDraft) return;
+      const set = new Set((targetDraft.recurrence && targetDraft.recurrence.byDay) || []);
       if (set.has(code)) set.delete(code); else set.add(code);
-      voiceUI.draft.recurrence = { freq: 'weekly', interval: 1, byDay: [...set] };
+      targetDraft.recurrence = { freq: 'weekly', interval: 1, byDay: [...set] };
       renderVoiceModalBody();
     }
 
-    function confirmSaveVoiceDraft(e) {
-      e.preventDefault();
-      if (!voiceUI.draft) return;
-      const clean = VoiceScheduler.sanitizeParsedTask(voiceUI.draft);
-      if (!clean.title) {
-        voiceUI.errorMsg = clean.target === 'project' ? 'Please enter a project name before saving.' : 'Please enter a title before saving.';
-        renderVoiceModalBody();
-        return;
-      }
-      if (clean.target === 'project' && !clean.company) {
-        voiceUI.errorMsg = 'Please enter a client / company name for this shoot project.';
-        renderVoiceModalBody();
-        return;
-      }
-
+    function saveSingleVoiceItem(clean) {
       let savedProjectId = null;
+      let savedDestination = 'task';
       if (clean.target === 'project') {
         ensureCompanyExists(clean.company);
         const rate = Number(clean.ratePerReel) || Number(state.settings.defaultRate) || 3500;
@@ -6380,6 +6428,7 @@
         };
         state.projects.unshift(proj);
         savedProjectId = proj.id;
+        savedDestination = 'project';
         if (clean.autoCreateTasks) {
           const subs = Array.from({ length: clean.totalReels }, (_, i) => ({
             id: uid('st'),
@@ -6423,12 +6472,23 @@
         state.schedules.push(block);
         selectedCalDate = clean.date;
         calDate = isoToLocalDate(clean.date);
+        savedDestination = 'schedule';
       } else {
         if (clean.company) ensureCompanyExists(clean.company);
-        let group = state.tasks.find(t => t.id === 't_voice_reminders' || t.title === 'Voice Reminders');
-        if (!group) {
-          group = { id: 't_voice_reminders', projectId: null, company: 'STUDIO', title: 'Voice Reminders', subtasks: [] };
-          state.tasks.unshift(group);
+        let group;
+        if (clean.company) {
+          const compLower = clean.company.toLowerCase();
+          group = state.tasks.find(t => !t.projectId && String(t.company || '').toLowerCase() === compLower && /— Tasks$/i.test(t.title || ''));
+          if (!group) {
+            group = { id: uid('t'), projectId: null, company: clean.company, title: `${clean.company} — Tasks`, subtasks: [] };
+            state.tasks.unshift(group);
+          }
+        } else {
+          group = state.tasks.find(t => t.id === 't_voice_reminders' || t.title === 'Voice Reminders');
+          if (!group) {
+            group = { id: 't_voice_reminders', projectId: null, company: 'STUDIO', title: 'Voice Reminders', subtasks: [] };
+            state.tasks.unshift(group);
+          }
         }
         group.subtasks.push({
           id: uid('st'),
@@ -6443,18 +6503,49 @@
           source: 'voice',
           notes: [clean.company ? `Client: ${clean.company}` : '', clean.time ? `Scheduled for ${formatTime12h(clean.time)}` : '', clean.notes].filter(Boolean).join(' · ')
         });
+        savedDestination = 'task';
+      }
+      return { ...clean, savedProjectId, savedDestination };
+    }
+
+    function confirmSaveVoiceDraft(e) {
+      e.preventDefault();
+      const activeDrafts = voiceUI.drafts.length ? voiceUI.drafts : (voiceUI.draft ? [voiceUI.draft] : []);
+      if (!activeDrafts.length) return;
+
+      const cleanedList = activeDrafts.map(item => VoiceScheduler.sanitizeParsedTask(item));
+      for (let i = 0; i < cleanedList.length; i++) {
+        const clean = cleanedList[i];
+        const prefix = cleanedList.length > 1 ? `Item #${i + 1}: ` : '';
+        if (!clean.title) {
+          voiceUI.errorMsg = `${prefix}${clean.target === 'project' ? 'Please enter a project name before saving.' : 'Please enter a title before saving.'}`;
+          renderVoiceModalBody();
+          return;
+        }
+        if (clean.target === 'project' && !clean.company) {
+          voiceUI.errorMsg = `${prefix}Please enter a client / company name for this shoot project.`;
+          renderVoiceModalBody();
+          return;
+        }
       }
 
+      const savedList = cleanedList.map(saveSingleVoiceItem);
       saveState();
-      voiceUI.lastSavedTask = { ...clean, savedProjectId };
-      voiceUI.draft = null;
+      voiceUI.lastSavedTasks = savedList;
+      voiceUI.lastSavedTask = savedList[0] || null;
+      clearVoiceDrafts();
       voiceUI.finalText = '';
       voiceUI.interimText = '';
       voiceUI.errorMsg = '';
       render();
       renderVoiceModalBody();
-      const targetLabel = clean.target === 'project' ? 'Reel Tracker' : clean.target === 'schedule' ? 'Schedule' : 'Tasks';
-      toast(`Saved "${clean.company && clean.target === 'project' ? `${clean.company} — ${clean.title}` : clean.title}" to ${targetLabel}`);
+      if (savedList.length === 1) {
+        const s = savedList[0];
+        const destLbl = s.savedDestination === 'project' ? 'Reel Tracker' : s.savedDestination === 'schedule' ? 'Schedule' : 'Tasks';
+        toast(`Saved "${s.company && s.savedDestination === 'project' ? `${s.company} — ${s.title}` : s.title}" to ${destLbl}`);
+      } else {
+        toast(`Saved ${savedList.length} separate items`);
+      }
     }
 
     function downloadScheduleBlockICS(blockId, dateISO) {
@@ -6473,10 +6564,11 @@
       toast('Calendar .ics file downloaded');
     }
 
-    function downloadLastVoiceICS() {
-      if (!voiceUI.lastSavedTask) return;
-      const ics = VoiceScheduler.buildICSContent(voiceUI.lastSavedTask);
-      downloadTextFile(`${voiceUI.lastSavedTask.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'reminder'}.ics`, ics, 'text/calendar;charset=utf-8');
+    function downloadLastVoiceICS(idx = 0) {
+      const target = (voiceUI.lastSavedTasks && voiceUI.lastSavedTasks[idx]) || voiceUI.lastSavedTask;
+      if (!target) return;
+      const ics = VoiceScheduler.buildICSContent(target);
+      downloadTextFile(`${target.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'reminder'}.ics`, ics, 'text/calendar;charset=utf-8');
       toast('Calendar .ics file downloaded');
     }
 
@@ -6496,12 +6588,16 @@
       };
       const badge = modeBadgeMap[voiceUI.onDeviceStatus] || modeBadgeMap.unavailable;
 
-      const d = voiceUI.draft;
+      const draftsList = voiceUI.drafts.length ? voiceUI.drafts : (voiceUI.draft ? [voiceUI.draft] : []);
+      const d = draftsList[0] || null;
+      const isMulti = draftsList.length > 1;
       const captionText = (voiceUI.finalText + (voiceUI.interimText ? ' ' + voiceUI.interimText : '')).trim();
-      const saved = voiceUI.lastSavedTask;
+      const savedList = voiceUI.lastSavedTasks.length ? voiceUI.lastSavedTasks : (voiceUI.lastSavedTask ? [voiceUI.lastSavedTask] : []);
+      const saved = savedList[0] || null;
       const recMode = d
         ? (d.recurrence.freq === 'weekly' && d.recurrence.byDay.length === 5 && ['MO','TU','WE','TH','FR'].every(x => d.recurrence.byDay.includes(x)) ? 'weekdays' : d.recurrence.freq)
         : 'none';
+      const meta = voiceUI.draftMeta || (d ? { rawTranscript: d.rawTranscript, parserSource: d.parserSource, parserModel: d.parserModel } : {});
 
       host.innerHTML = `
         <div class="space-y-4">
@@ -6510,7 +6606,7 @@
               <h2 id="voice-modal-title" class="font-display text-2xl font-bold text-softwhite">Voice Scheduler</h2>
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span id="voice-mode-badge" class="inline-flex items-center px-2 py-0.5 rounded-full border font-mono text-[9.5px] uppercase tracking-wider ${badge.cls}">${esc(badge.label)}</span>
-                ${hasGeminiKey() && state.settings.voiceAiEnabled ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full border font-mono text-[9.5px] uppercase tracking-wider text-sky-300 border-sky-400/35 bg-sky-500/10">AI: ${esc(state.settings.voiceAiModel || 'gemini-helium')}</span>` : `<button type="button" onclick="closeModal(); navigate('settings');" class="font-mono text-[10px] uppercase text-muted hover:text-neon">Optional Gemini Key →</button>`}
+                ${hasGeminiKey() && state.settings.voiceAiEnabled ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full border font-mono text-[9.5px] uppercase tracking-wider text-sky-300 border-sky-400/35 bg-sky-500/10">AI: ${esc(state.settings.voiceAiModel || 'gemini-3.5-flash-lite')}</span>` : `<button type="button" onclick="closeModal(); navigate('settings');" class="font-mono text-[10px] uppercase text-muted hover:text-neon">Optional Gemini Key →</button>`}
                 ${voiceUI.onDeviceStatus === 'downloadable' ? `<button type="button" onclick="downloadLocalVoicePack()" class="font-mono text-[10px] uppercase text-neon hover:underline">Download Local Model</button>` : ''}
               </div>
             </div>
@@ -6529,18 +6625,32 @@
           ${saved ? `
             <div class="p-4 rounded-2xl bg-neon/[0.07] border border-neon/35 space-y-3">
               <div class="flex items-center justify-between gap-2">
-                <div class="font-mono text-[10px] uppercase tracking-widest text-neon">Saved to ${esc(saved.target === 'project' ? 'Reel Tracker' : saved.target === 'schedule' ? 'Schedule' : 'Task Manager')}</div>
-                <span class="font-mono text-[10px] text-softwhite">${esc(saved.target === 'project' ? `${saved.totalReels} reels · ${saved.status}` : saved.priority)}</span>
+                <div class="font-mono text-[10px] uppercase tracking-widest text-neon">
+                  ${savedList.length > 1 ? `Saved ${savedList.length} Separate Items` : `Saved to ${esc((saved.savedDestination || saved.target) === 'project' ? 'Reel Tracker' : (saved.savedDestination || saved.target) === 'schedule' ? 'Schedule' : 'Task Manager')}`}
+                </div>
+                <button type="button" onclick="voiceUI.lastSavedTask=null; voiceUI.lastSavedTasks=[]; renderVoiceModalBody();" class="btn-neon px-3 py-1 rounded-lg font-mono text-[10px] uppercase">Add Another</button>
               </div>
-              <div class="text-sm font-semibold text-softwhite">${esc(saved.company && saved.target === 'project' ? `${saved.company} — ${saved.title}` : saved.title)}</div>
-              <div class="font-mono text-[11px] text-ash">
-                ${saved.company && saved.target !== 'project' ? `${esc(saved.company)} · ` : ''}${esc(saved.date)}${saved.time ? ` · ${formatTime12h(saved.time)}` : ''}${saved.target === 'schedule' ? ` (${formatDuration(saved.durationMins)})` : ''}${saved.target !== 'project' && saved.recurrence.freq !== 'none' ? ` · ${esc(VoiceScheduler.recurrenceLabel(saved.recurrence))}` : ''}${saved.target === 'project' && saved.ratePerReel ? ` · ${money(saved.ratePerReel)}/reel` : ''}
-              </div>
-              <div class="flex flex-wrap gap-2 pt-1">
-                ${saved.savedProjectId ? `<button type="button" onclick="closeModal(); navigate('reels'); openProjectDrawer('${saved.savedProjectId}');" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="folder-open" class="w-3.5 h-3.5 text-neon"></i> Open Project</button>` : ''}
-                <button type="button" onclick="downloadLastVoiceICS()" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="calendar-plus" class="w-3.5 h-3.5 text-neon"></i> Download .ics</button>
-                <a href="${esc(VoiceScheduler.buildGoogleCalendarUrl(saved))}" target="_blank" rel="noopener noreferrer" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase flex items-center gap-1.5"><i data-lucide="external-link" class="w-3.5 h-3.5 text-neon"></i> Google Calendar</a>
-                <button type="button" onclick="voiceUI.lastSavedTask=null; renderVoiceModalBody();" class="btn-neon px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase ml-auto">Add Another</button>
+              <div class="space-y-2.5 max-h-[50vh] overflow-y-auto pr-1">
+                ${savedList.map((sv, idx) => {
+                  const dest = sv.savedDestination || sv.target;
+                  const destLbl = dest === 'project' ? 'Reel Tracker' : dest === 'schedule' ? 'Schedule' : 'Task Manager';
+                  return `
+                    <div class="p-3 rounded-xl bg-obsidian/70 border border-white/[0.08] space-y-2">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-sm font-semibold text-softwhite">${esc(sv.company && dest === 'project' ? `${sv.company} — ${sv.title}` : sv.title)}</span>
+                        <span class="font-mono text-[9.5px] uppercase text-neon">${esc(destLbl)}</span>
+                      </div>
+                      <div class="font-mono text-[11px] text-ash">
+                        ${sv.company && dest !== 'project' ? `${esc(sv.company)} · ` : ''}${esc(sv.date)}${sv.time ? ` · ${formatTime12h(sv.time)}` : ''}${dest === 'schedule' ? ` (${formatDuration(sv.durationMins)})` : ''}${dest === 'project' ? ` · ${sv.totalReels} reels · ${esc(sv.status)}${sv.ratePerReel ? ` · ${money(sv.ratePerReel)}/reel` : ''}` : ` · ${esc(sv.priority)}`}${dest !== 'project' && sv.recurrence.freq !== 'none' ? ` · ${esc(VoiceScheduler.recurrenceLabel(sv.recurrence))}` : ''}
+                      </div>
+                      <div class="flex flex-wrap gap-2">
+                        ${sv.savedProjectId ? `<button type="button" onclick="closeModal(); navigate('reels'); openProjectDrawer('${sv.savedProjectId}');" class="btn-ghost px-2.5 py-1 rounded-lg font-mono text-[9.5px] uppercase flex items-center gap-1"><i data-lucide="folder-open" class="w-3 h-3 text-neon"></i> Open Project</button>` : ''}
+                        <button type="button" onclick="downloadLastVoiceICS(${idx})" class="btn-ghost px-2.5 py-1 rounded-lg font-mono text-[9.5px] uppercase flex items-center gap-1"><i data-lucide="calendar-plus" class="w-3 h-3 text-neon"></i> .ics</button>
+                        <a href="${esc(VoiceScheduler.buildGoogleCalendarUrl(sv))}" target="_blank" rel="noopener noreferrer" class="btn-ghost px-2.5 py-1 rounded-lg font-mono text-[9.5px] uppercase flex items-center gap-1"><i data-lucide="external-link" class="w-3 h-3 text-neon"></i> Google Calendar</a>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
               </div>
             </div>
           ` : voiceUI.isParsing ? `
@@ -6548,17 +6658,129 @@
               <div class="w-10 h-10 rounded-full border-2 border-neon/25 border-t-neon animate-spin"></div>
               <div class="font-display font-bold text-base text-softwhite">Analyzing with Gemini…</div>
               <div class="text-xs text-muted max-w-sm">Sending transcript text only (<code>store: false</code>) with automatic fallback to on-device parsing.</div>
-              <button type="button" onclick="voiceUI.parseSeq++; voiceUI.isParsing=false; voiceUI.draft=VoiceScheduler.parseVoiceCommand(voiceUI.finalText, todayDate(), getVoiceParseOptions()); renderVoiceModalBody();" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase">Use On-Device Now</button>
+              <button type="button" onclick="voiceUI.parseSeq++; voiceUI.isParsing=false; const fb=VoiceScheduler.parseVoiceCommands(voiceUI.finalText, todayDate(), getVoiceParseOptions()); setVoiceDraftItems(fb.items, { rawTranscript: fb.rawTranscript, parserSource: 'local', parserModel: '' }, fb.items.length>1 ? fb.warnings : []); renderVoiceModalBody();" class="btn-ghost px-3 py-1.5 rounded-lg font-mono text-[10px] uppercase">Use On-Device Now</button>
             </div>
+          ` : isMulti ? `
+            <!-- Multi-Item Confirmation Card (Separate cards per company / task) -->
+            <form onsubmit="confirmSaveVoiceDraft(event)" class="p-4 rounded-2xl bg-obsidian border border-neon/35 space-y-3.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-mono text-[10px] uppercase tracking-widest text-neon">${draftsList.length} Separate Items Detected — Confirm Each</span>
+                  <span id="voice-parser-source" class="px-2 py-0.5 rounded-full font-mono text-[9px] uppercase border ${meta.parserSource === 'gemini' ? 'bg-sky-500/10 border-sky-400/35 text-sky-300' : 'bg-white/[0.04] border-white/10 text-muted'}">${meta.parserSource === 'gemini' ? `Gemini · ${esc(meta.parserModel || 'flash-lite')}` : 'On-device parser'}</span>
+                </div>
+                <button type="button" onclick="clearVoiceDrafts(); voiceUI.errorMsg=''; renderVoiceModalBody();" class="font-mono text-[10px] uppercase text-muted hover:text-softwhite">Discard All</button>
+              </div>
+
+              <div class="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] text-xs text-ash" role="status" aria-live="polite">
+                <span class="font-mono text-[9.5px] uppercase text-muted mr-1">What I heard:</span>
+                <span class="text-softwhite">“${esc(meta.rawTranscript || '')}”</span>
+              </div>
+
+              ${(voiceUI.draftWarnings || []).length ? `
+                <div class="space-y-1">
+                  ${voiceUI.draftWarnings.map(w => `<div class="font-mono text-[10px] text-amber-300">• ${esc(w)}</div>`).join('')}
+                </div>
+              ` : ''}
+
+              <datalist id="se-companies">${state.companies.map(c => `<option value="${esc(c.name)}">`).join('')}</datalist>
+
+              <div class="space-y-3 max-h-[52vh] overflow-y-auto pr-1">
+                ${draftsList.map((it, idx) => `
+                  <div class="p-3.5 rounded-xl bg-white/[0.025] border border-white/10 space-y-2.5" data-voice-draft-index="${idx}">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex items-center gap-2">
+                        <span class="px-2 py-0.5 rounded-full bg-neon/15 border border-neon/35 font-mono text-[9.5px] uppercase text-neon font-semibold">#${idx + 1}${it.company ? ` · ${esc(it.company)}` : ''}</span>
+                        <select aria-label="Item ${idx + 1} type" onchange="setVoiceDraftField('target', this.value, ${idx})" class="studio-input py-1 px-2 w-auto font-mono text-[10.5px] text-softwhite">
+                          <option class="bg-obsidian text-softwhite" value="project" ${it.target === 'project' ? 'selected' : ''}>Shoot Project</option>
+                          <option class="bg-obsidian text-softwhite" value="schedule" ${it.target === 'schedule' ? 'selected' : ''}>Schedule Block</option>
+                          <option class="bg-obsidian text-softwhite" value="task" ${it.target === 'task' ? 'selected' : ''}>Task Manager</option>
+                        </select>
+                      </div>
+                      <button type="button" onclick="removeVoiceDraftItem(${idx})" aria-label="Remove item ${idx + 1}" class="font-mono text-[9.5px] uppercase text-rose-300 hover:underline">Remove</button>
+                    </div>
+                    ${(it.warnings || []).length ? `<div class="space-y-0.5">${it.warnings.map(w => `<div class="font-mono text-[9.5px] text-amber-300">• ${esc(w)}</div>`).join('')}</div>` : ''}
+                    <div class="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <div class="sm:col-span-5">
+                        <label class="studio-label" for="vc-company-${idx}">Client / Company</label>
+                        <input id="vc-company-${idx}" ${it.target === 'project' ? 'required' : ''} list="se-companies" maxlength="80" value="${esc(it.company || '')}" oninput="setVoiceDraftField('company', this.value, ${idx})" class="studio-input text-xs py-1.5" placeholder="e.g. CORE (Abel)" />
+                      </div>
+                      <div class="sm:col-span-7">
+                        <label class="studio-label" for="vc-title-${idx}">${it.target === 'project' ? 'Project Name' : 'Title'}</label>
+                        <input id="vc-title-${idx}" required maxlength="120" value="${esc(it.title || '')}" oninput="setVoiceDraftField('title', this.value, ${idx})" class="studio-input text-xs py-1.5" placeholder="e.g. 2 Reels Delivery" />
+                      </div>
+                    </div>
+                    ${it.target === 'project' ? `
+                      <div class="grid grid-cols-2 sm:grid-cols-12 gap-2">
+                        <div class="col-span-2 sm:col-span-4">
+                          <label class="studio-label" for="vc-date-${idx}">Deadline</label>
+                          <input id="vc-date-${idx}" type="date" required value="${esc(it.date)}" oninput="setVoiceDraftField('date', this.value, ${idx})" class="studio-input font-mono text-xs py-1.5" />
+                        </div>
+                        <div class="sm:col-span-2">
+                          <label class="studio-label" for="vc-reels-${idx}">Reels</label>
+                          <input id="vc-reels-${idx}" type="number" min="1" max="200" required value="${Number(it.totalReels) || 1}" oninput="setVoiceDraftField('totalReels', Number(this.value), ${idx})" class="studio-input font-mono text-xs py-1.5" />
+                        </div>
+                        <div class="sm:col-span-3">
+                          <label class="studio-label" for="vc-rate-${idx}">Rate/Reel</label>
+                          <input id="vc-rate-${idx}" type="number" min="0" value="${Number(it.ratePerReel) || Number(state.settings.defaultRate) || 3500}" oninput="setVoiceDraftField('ratePerReel', Number(this.value), ${idx})" class="studio-input font-mono text-xs py-1.5" />
+                        </div>
+                        <div class="sm:col-span-3">
+                          <label class="studio-label" for="vc-status-${idx}">Status</label>
+                          <select id="vc-status-${idx}" onchange="setVoiceDraftField('status', this.value, ${idx})" class="studio-input text-xs py-1.5">
+                            ${PROJECT_STATUSES.map(s => `<option ${it.status === s ? 'selected' : ''}>${s}</option>`).join('')}
+                          </select>
+                        </div>
+                      </div>
+                    ` : `
+                      <div class="grid grid-cols-2 sm:grid-cols-12 gap-2">
+                        <div class="col-span-2 sm:col-span-4">
+                          <label class="studio-label" for="vc-date-${idx}">Date</label>
+                          <input id="vc-date-${idx}" type="date" required value="${esc(it.date)}" oninput="setVoiceDraftField('date', this.value, ${idx})" class="studio-input font-mono text-xs py-1.5" />
+                        </div>
+                        <div class="sm:col-span-3">
+                          <label class="studio-label" for="vc-time-${idx}">Time</label>
+                          <input id="vc-time-${idx}" type="time" value="${esc(it.time || '')}" oninput="setVoiceDraftField('time', this.value || null, ${idx})" class="studio-input font-mono text-xs py-1.5" />
+                        </div>
+                        <div class="sm:col-span-2">
+                          <label class="studio-label" for="vc-dur-${idx}">Dur</label>
+                          <select id="vc-dur-${idx}" onchange="setVoiceDraftField('durationMins', Number(this.value), ${idx})" class="studio-input font-mono text-xs py-1.5">
+                            ${[[15,'15m'],[30,'30m'],[45,'45m'],[60,'1h'],[90,'1.5h'],[120,'2h'],[180,'3h'],[240,'4h']].map(([m, lbl]) => `<option value="${m}" ${Number(it.durationMins) === m ? 'selected' : ''}>${lbl}</option>`).join('')}
+                          </select>
+                        </div>
+                        <div class="sm:col-span-3">
+                          <label class="studio-label" for="vc-pri-${idx}">Priority</label>
+                          <select id="vc-pri-${idx}" onchange="setVoiceDraftField('priority', this.value, ${idx})" class="studio-input text-xs py-1.5">
+                            ${VoiceScheduler.VALID_PRIORITIES.map(p => `<option ${it.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
+                          </select>
+                        </div>
+                      </div>
+                    `}
+                    <div>
+                      <input id="vc-notes-${idx}" maxlength="500" value="${esc(it.notes || '')}" oninput="setVoiceDraftField('notes', this.value, ${idx})" class="studio-input text-xs py-1.5" placeholder="Notes (optional)" />
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" onclick="continueVoiceListening()" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="plus-circle" class="w-3.5 h-3.5 text-neon"></i> Add More</button>
+                  <button type="button" onclick="addBlankVoiceDraftItem()" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase">+ Add Item</button>
+                </div>
+                <div class="flex gap-2">
+                  <button type="button" onclick="clearVoiceDrafts(); renderVoiceModalBody();" class="btn-ghost px-3.5 py-2 rounded-xl text-xs">Cancel</button>
+                  <button type="submit" id="voice-save-all-btn" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase">Confirm &amp; Save All (${draftsList.length})</button>
+                </div>
+              </div>
+            </form>
           ` : d ? `
-            <!-- Mandatory Confirmation Card (Never auto-saves) -->
+            <!-- Mandatory Confirmation Card (Single Item — Never auto-saves) -->
             <form onsubmit="confirmSaveVoiceDraft(event)" class="p-4 rounded-2xl bg-obsidian border border-neon/35 space-y-3.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-mono text-[10px] uppercase tracking-widest text-neon">Extracted Fields — Confirm Before Saving</span>
-                  <span id="voice-parser-source" class="px-2 py-0.5 rounded-full font-mono text-[9px] uppercase border ${d.parserSource === 'gemini' ? 'bg-sky-500/10 border-sky-400/35 text-sky-300' : 'bg-white/[0.04] border-white/10 text-muted'}">${d.parserSource === 'gemini' ? `Gemini · ${esc(d.parserModel || 'helium')}` : 'On-device parser'}</span>
+                  <span id="voice-parser-source" class="px-2 py-0.5 rounded-full font-mono text-[9px] uppercase border ${d.parserSource === 'gemini' ? 'bg-sky-500/10 border-sky-400/35 text-sky-300' : 'bg-white/[0.04] border-white/10 text-muted'}">${d.parserSource === 'gemini' ? `Gemini · ${esc(d.parserModel || 'flash-lite')}` : 'On-device parser'}</span>
                 </div>
-                <button type="button" onclick="voiceUI.draft=null; voiceUI.errorMsg=''; renderVoiceModalBody();" class="font-mono text-[10px] uppercase text-muted hover:text-softwhite">Discard</button>
+                <button type="button" onclick="clearVoiceDrafts(); voiceUI.errorMsg=''; renderVoiceModalBody();" class="font-mono text-[10px] uppercase text-muted hover:text-softwhite">Discard</button>
               </div>
 
               <div class="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] text-xs text-ash" role="status" aria-live="polite">
@@ -6702,10 +6924,11 @@
               <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
                 <div class="flex flex-wrap gap-2">
                   <button type="button" onclick="continueVoiceListening()" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="plus-circle" class="w-3.5 h-3.5 text-neon"></i> Add More</button>
-                  <button type="button" onclick="voiceUI.draft=null; onMicButtonClick();" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5 text-ash"></i> Restart</button>
+                  <button type="button" onclick="addBlankVoiceDraftItem()" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase">+ Split</button>
+                  <button type="button" onclick="clearVoiceDrafts(); onMicButtonClick();" class="btn-ghost px-3 py-2 rounded-xl font-mono text-[11px] uppercase flex items-center gap-1.5"><i data-lucide="mic" class="w-3.5 h-3.5 text-ash"></i> Restart</button>
                 </div>
                 <div class="flex gap-2">
-                  <button type="button" onclick="voiceUI.draft=null; renderVoiceModalBody();" class="btn-ghost px-3.5 py-2 rounded-xl text-xs">Cancel</button>
+                  <button type="button" onclick="clearVoiceDrafts(); renderVoiceModalBody();" class="btn-ghost px-3.5 py-2 rounded-xl text-xs">Cancel</button>
                   <button type="submit" class="btn-neon px-4 py-2 rounded-xl font-mono text-xs uppercase">Confirm &amp; Save</button>
                 </div>
               </div>
