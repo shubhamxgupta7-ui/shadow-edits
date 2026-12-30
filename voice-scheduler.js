@@ -931,6 +931,169 @@
     };
   }
 
+  const ORDINAL_TO_NUM = {
+    first: 1, '1st': 1, one: 1, '1': 1,
+    second: 2, '2nd': 2, two: 2, '2': 2,
+    third: 3, '3rd': 3, three: 3, '3': 3,
+    fourth: 4, '4th': 4, four: 4, '4': 4,
+    fifth: 5, '5th': 5, five: 5, '5': 5,
+    sixth: 6, '6th': 6, six: 6, '6': 6,
+    seventh: 7, '7th': 7, seven: 7, '7': 7,
+    eighth: 8, '8th': 8, eight: 8, '8': 8,
+    ninth: 9, '9th': 9, nine: 9, '9': 9,
+    tenth: 10, '10th': 10, ten: 10, '10': 10
+  };
+
+  function sanitizeReelEntry(entry, fallbackDate) {
+    const src = entry && typeof entry === 'object' ? entry : {};
+    const name = clampText(src.name || src.title, MAX_TITLE_LEN) || 'Edit Cut';
+    const date = isValidISODate(src.date || src.deadline)
+      ? (src.date || src.deadline)
+      : (isValidISODate(fallbackDate) ? fallbackDate : formatISODate(new Date()));
+    const time = src.time && isValidTime24(src.time) ? src.time : null;
+    const priority = normalizePriority(src.priority);
+    const notes = clampText(src.notes, MAX_NOTES_LEN);
+    return { name, date, time, priority, notes };
+  }
+
+  // Deterministic Company-First Reel Breakdown parser:
+  // "Food campaign shoot, 3 reels, first reel is burger unboxing for tomorrow, second reel is chef interview for Friday, third reel is kitchen tour deadline Monday"
+  function parseCompanyReelBreakdown(rawInput, referenceDate, options) {
+    const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
+      ? new Date(referenceDate.getTime())
+      : new Date();
+    const opts = options && typeof options === 'object' ? options : {};
+    const lockedCompany = clampText(opts.lockedCompany, 80);
+    const defaultRate = Number.isFinite(Number(opts.defaultRate)) && Number(opts.defaultRate) > 0
+      ? Number(opts.defaultRate)
+      : 3500;
+    const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
+    if (!rawTranscript) return null;
+
+    const warnings = [];
+    let normalized = rawTranscript
+      .replace(/[’‘]/g, "'")
+      .replace(/\b([ap])\.\s*m\.?/gi, (_, ap) => `${ap.toLowerCase()}m`)
+      .replace(/\b(\d{1,2})\.(\d{2})\s*(am|pm)\b/gi, '$1:$2 $3')
+      .replace(/\s+/g, ' ')
+      .trim();
+    normalized = applySelfCorrections(normalized, warnings);
+    normalized = normalized
+      .replace(/\b(?:uh+|um+|er+|ah+|hmm+|what\s+(?:we|you)\s+(?:call|say)|you\s+know|i\s+mean)\b[,\s]*/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const markerRe = /(?:\b(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)\s+reel\b|\breel\s+(?:number\s+|#\s*)?(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b)/gi;
+    const markers = [];
+    let m;
+    while ((m = markerRe.exec(normalized)) !== null) {
+      const ordRaw = (m[1] || m[2] || '').toLowerCase();
+      markers.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        num: ORDINAL_TO_NUM[ordRaw] || (markers.length + 1)
+      });
+    }
+    if (!markers.length) return null;
+
+    const headerRaw = normalized.slice(0, markers[0].start).replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '').trim();
+    const headerParsed = headerRaw ? parseVoiceCommand(headerRaw, ref, { knownCompanies: opts.knownCompanies, defaultRate }) : null;
+    const headerHasDeadline = headerRaw && /\b(?:today|tomorrow|tonight|day\s+after\s+tomorrow|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}|in\s+\d+\s+(?:day|week)s?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))\b/i.test(headerRaw);
+    const headerDeadline = headerHasDeadline && headerParsed ? headerParsed.date : formatISODate(ref);
+
+    // Count explicit reels mentioned in header (e.g. "3 reels" or "four reels")
+    let headerReelsCount = 0;
+    const hCountMatch = headerRaw.match(new RegExp(`\\b(${NUM_TOKEN_ALT})\\s+(?:vertical\\s+|campaign\\s+|product\\s+|food\\s+|edit\\s+|total\\s+)?reels?\\b`, 'i')) ||
+      headerRaw.match(new RegExp(`\\breels?\\s*(?:are|is|count|:)?\\s*(${NUM_TOKEN_ALT})\\b`, 'i'));
+    if (hCountMatch) {
+      const n = parseSpokenNumber(hCountMatch[1]);
+      if (n !== null && n >= 1) headerReelsCount = Math.min(50, Math.round(n));
+    }
+
+    const parsedReels = [];
+    for (let i = 0; i < markers.length; i++) {
+      const segStart = markers[i].end;
+      const segEnd = i + 1 < markers.length ? markers[i + 1].start : normalized.length;
+      let seg = normalized.slice(segStart, segEnd)
+        .replace(/^[\s,.:;-]+/, '')
+        .replace(/\b(?:is|will\s+be|should\s+be|would\s+be|about|called|named|titled)\s+/i, '')
+        .replace(/[,;\s]*(?:\band\s+)?(?:the\s+)?$/i, '')
+        .trim();
+      if (!seg) {
+        parsedReels.push({ name: 'Edit Cut', date: headerDeadline, time: null, priority: 'Medium', notes: '' });
+        continue;
+      }
+      const p = parseVoiceCommand(seg, ref, { knownCompanies: [], defaultRate });
+      const segHasDate = /\b(?:today|tomorrow|tonight|day\s+after\s+tomorrow|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}|in\s+\d+\s+(?:day|week)s?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))\b/i.test(seg);
+      const reelDate = segHasDate ? p.date : headerDeadline;
+      let reelName = (p.title || seg)
+        .replace(/^(?:is|about|for|of|the)\s+/i, '')
+        .replace(/\s+(?:and|the|for|on|due|deadline|at|,)+$/i, '')
+        .trim();
+      if (!reelName || /^(?:reel|edit|project|schedule)$/i.test(reelName)) reelName = 'Edit Cut';
+      parsedReels.push(sanitizeReelEntry({
+        name: titleCasePhrase(reelName),
+        date: reelDate,
+        time: p.time || null,
+        priority: p.priority || 'Medium',
+        notes: p.notes || ''
+      }, headerDeadline));
+    }
+
+    const totalReels = Math.max(parsedReels.length, headerReelsCount || parsedReels.length);
+    while (parsedReels.length < totalReels && parsedReels.length < 50) {
+      parsedReels.push({ name: 'Edit Cut', date: headerDeadline, time: null, priority: 'Medium', notes: '' });
+    }
+
+    // Overall deadline = explicit header deadline if later than all, else latest reel date
+    const allDates = parsedReels.map(r => r.date).filter(isValidISODate).sort();
+    const latestReelDate = allDates.length ? allDates[allDates.length - 1] : headerDeadline;
+    const projectDeadline = headerHasDeadline && headerDeadline > latestReelDate ? headerDeadline : latestReelDate;
+
+    // Clean project name from header
+    let projectName = headerParsed ? clampText(headerParsed.title, MAX_TITLE_LEN) : '';
+    projectName = projectName
+      .replace(/\b\d+\s+reels?\b/gi, '')
+      .replace(/\b(?:i\s+have|have|need|want|to\s+edit|to\s+give|for\s+me|package)\b/gi, '')
+      .replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '')
+      .trim();
+    if (!projectName || /^(?:shoot\s+project|project|shoot|reels?|reel\s+delivery)$/i.test(projectName)) {
+      projectName = 'Reel Package';
+    } else {
+      projectName = titleCasePhrase(projectName);
+    }
+
+    const ratePerReel = headerParsed && headerParsed.ratePerReel ? headerParsed.ratePerReel : defaultRate;
+    const status = headerParsed ? normalizeProjectStatus(headerParsed.status) : 'Not Started';
+    const hasAnyTimedReel = parsedReels.some(r => Boolean(r.time));
+    const allWarnings = [...warnings, ...(headerParsed ? (headerParsed.warnings || []).filter(w => !/no time|no reel count|no client name|looks empty/i.test(w)) : [])];
+
+    return {
+      target: 'project',
+      title: projectName,
+      projectName,
+      company: lockedCompany || (headerParsed ? headerParsed.company : ''),
+      date: projectDeadline,
+      deadline: projectDeadline,
+      time: null,
+      durationMins: 60,
+      category: 'Editing',
+      totalReels: parsedReels.length,
+      completedReels: 0,
+      status,
+      ratePerReel,
+      autoCreateTasks: true,
+      autoScheduleReels: hasAnyTimedReel,
+      reels: parsedReels,
+      recurrence: { freq: 'none', interval: 1, byDay: [] },
+      priority: headerParsed ? headerParsed.priority : 'Medium',
+      notes: headerParsed ? headerParsed.notes : '',
+      rawTranscript,
+      warnings: [...new Set(allWarnings)],
+      parserSource: 'local'
+    };
+  }
+
   // Multi-item local parser: splits multi-company / multi-schedule commands into separate editable drafts
   function parseVoiceCommands(rawInput, referenceDate, options) {
     const ref = referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
@@ -938,7 +1101,29 @@
       : new Date();
     const opts = options && typeof options === 'object' ? options : {};
     const knownCompanies = Array.isArray(opts.knownCompanies) ? opts.knownCompanies.filter(Boolean) : [];
+    const lockedCompany = clampText(opts.lockedCompany, 80);
     const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
+
+    // Company-first mode: check for individual named reels first ("first reel ..., second reel ...")
+    if (lockedCompany || /\b(?:first|second|third|1st|2nd|3rd)\s+reel\b|\breel\s+(?:number\s+|#\s*)?(?:1|2|one|two)\b/i.test(rawTranscript)) {
+      const breakdown = parseCompanyReelBreakdown(rawTranscript, ref, { ...opts, lockedCompany });
+      if (breakdown) {
+        return {
+          items: [breakdown],
+          rawTranscript,
+          parserSource: 'local',
+          warnings: breakdown.warnings
+        };
+      }
+    }
+
+    if (lockedCompany) {
+      const single = parseVoiceCommand(rawTranscript, ref, opts);
+      single.company = lockedCompany;
+      single.warnings = (single.warnings || []).filter(w => !/no client name/i.test(w));
+      return { items: [single], rawTranscript, parserSource: 'local', warnings: single.warnings };
+    }
+
     const parts = splitMultiVoiceCommands(rawTranscript, knownCompanies);
 
     if (parts.length <= 1) {
@@ -1009,11 +1194,12 @@
     const apiKey = String(opts.apiKey || '').trim();
     const model = GEMINI_MODELS.includes(opts.model) ? opts.model : 'gemini-3.5-flash-lite';
     const knownCompanies = Array.isArray(opts.knownCompanies) ? opts.knownCompanies.filter(Boolean).slice(0, 80) : [];
+    const lockedCompany = clampText(opts.lockedCompany, 80);
     const defaultRate = Number.isFinite(Number(opts.defaultRate)) && Number(opts.defaultRate) > 0
       ? Number(opts.defaultRate)
       : 3500;
     const rawTranscript = clampText(rawInput, MAX_TRANSCRIPT_LEN);
-    const localFallback = () => parseVoiceCommands(rawTranscript, ref, { knownCompanies, defaultRate });
+    const localFallback = () => parseVoiceCommands(rawTranscript, ref, { knownCompanies, defaultRate, lockedCompany });
 
     if (!rawTranscript || !apiKey) {
       return localFallback();
@@ -1056,9 +1242,23 @@
           required: ['freq', 'interval', 'byDay']
         },
         notes: { type: 'string' },
+        reels: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              date: { type: 'string' },
+              time: { type: ['string', 'null'] },
+              priority: { type: 'string', enum: VALID_PRIORITIES },
+              notes: { type: 'string' }
+            },
+            required: ['name', 'date', 'time', 'priority', 'notes']
+          }
+        },
         warnings: { type: 'array', items: { type: 'string' } }
       },
-      required: ['target', 'title', 'company', 'date', 'time', 'durationMins', 'category', 'totalReels', 'completedReels', 'status', 'ratePerReel', 'priority', 'recurrence', 'notes', 'warnings']
+      required: ['target', 'title', 'company', 'date', 'time', 'durationMins', 'category', 'totalReels', 'completedReels', 'status', 'ratePerReel', 'priority', 'recurrence', 'notes', 'reels', 'warnings']
     };
 
     const schema = {
@@ -1073,16 +1273,17 @@
     const sysPrompt = [
       'You extract structured studio commands for SHADOW EDITS WORKFLOW (video editing & reel production OS).',
       `Reference local date/time: ${refIso} (${refDay}), ${refTime}.`,
-      `Known saved companies: ${knownCompanies.length ? knownCompanies.join(', ') : '(none yet)'}.`,
+      lockedCompany
+        ? `LOCKED COMPANY SELECTED BY USER: "${lockedCompany}". Assign company="${lockedCompany}" to EVERY item in items! Do NOT invent or change the company.`
+        : `Known saved companies: ${knownCompanies.length ? knownCompanies.join(', ') : '(none yet)'}.`,
       `Default rate per reel: ${defaultRate}.`,
       'Rules:',
-      '- CRITICAL MULTI-ITEM RULE: Whenever the user mentions TWO or more separate companies, separate schedules, separate shoot projects, or separate tasks in one message (for example: "Schedule me CORE\'s two reels for tomorrow, and with that also schedule another schedule of GROWING where three reels I want to give"), ALWAYS return SEPARATE entries in `items` — one per company / deliverable! NEVER combine two companies into a single item. Phrases like "alag se", "separately", "also", "and with that", "another schedule" ALWAYS mean separate entries in `items`.',
-      '- COMPANY ALIAS RULE: If the user says a short name or contact name in parentheses for a known company (e.g. "CORE" or "Abel" for "CORE (Abel)", "GROWING" or "Jowin" for "Growing (Jowin)"), ALWAYS output the exact saved company name from the list above.',
-      '- Handle natural rambling speech, Hinglish, fillers ("uh", "um", "what we call"), and SELF-CORRECTIONS ("make it 6 reels, no wait 5" -> totalReels=5, "for Abel, actually Nike" -> company="Nike", and add a short warning noting the correction).',
-      '- NEVER put the whole spoken sentence in title. Keep title crisp (e.g., "2 Reels Delivery", "Food Shoot", "Client Call", "Send raw footage").',
-      '- Choose target: "project" for shoot/reel projects; "schedule" for scheduled calendar blocks/calls/editing/delivery slots; "task" for untimed reminders/to-dos. If a scheduled item has no clock time spoken, set time=null and add a brief warning asking to pick a time or switch to Task.',
-      '- If a second item omits a date (e.g. "CORE\'s 2 reels tomorrow and also GROWING 3 reels"), inherit the shared date from the first item.',
-      '- For "project", format topic cleanly (e.g., "food" -> "Food Shoot"). Ignore vague status phrases like "keep the status like that" (use "Not Started"). For reel ranges like "four or five", pick 5 and add a warning.',
+      '- REEL BREAKDOWN RULE: Whenever the user describes individual reels (e.g. "3 reels, first reel is burger unboxing for tomorrow, second reel is chef interview for Friday, third reel is kitchen tour deadline Monday" OR "reel 1 ..., reel 2 ..."), set target="project", totalReels=<count>, and populate `reels` with ONE entry per reel: clean short `name`, its own YYYY-MM-DD `date`, optional HH:MM `time` (or null), `priority`, and `notes`. Pad unnamed remaining reels with name="Edit Cut". Set the project `date` to the overall spoken deadline or latest reel date. If no individual reels are named, return `reels: []`.',
+      '- CRITICAL MULTI-ITEM RULE: When no single company is locked and the user mentions TWO or more separate companies/deliverables (e.g. "CORE\'s two reels tomorrow and also GROWING three reels"), ALWAYS return SEPARATE entries in `items` — never merge two companies! ("alag se", "separately", "also", "and with that", "another schedule" = separate items).',
+      '- COMPANY ALIAS RULE: Map short names or contact names in parentheses to the exact saved company name (e.g. "CORE" or "Abel" -> "CORE (Abel)", "GROWING" or "Jowin" -> "Growing (Jowin)").',
+      '- Handle natural rambling speech, Hinglish, fillers ("uh", "um", "what we call"), and SELF-CORRECTIONS ("make it 6 reels, no wait 5" -> totalReels=5, adding a short warning).',
+      '- NEVER put the whole spoken sentence in title or reel name. Keep titles crisp (e.g., "Food Campaign Shoot", "Burger Unboxing", "Client Call").',
+      '- Choose target: "project" for shoots/reel packages/reel breakdowns; "schedule" for timed calendar blocks/calls/editing slots; "task" for untimed reminders.',
       '- Use YYYY-MM-DD for date and HH:MM (24h) or null for time. durationMins between 15 and 480. ratePerReel defaults to the default rate if omitted.',
       '- For recurrence, use byDay codes SU/MO/TU/WE/TH/FR/SA when freq="weekly".'
     ].join('\n');
@@ -1134,8 +1335,19 @@
 
       const items = rawItems.slice(0, 12).map(it => {
         const clean = sanitizeParsedTask({ ...it, rawTranscript });
-        const matched = knownCompanies.length ? matchKnownCompany(clean.company, knownCompanies) : '';
-        if (matched) clean.company = matched;
+        if (lockedCompany) {
+          clean.company = lockedCompany;
+        } else {
+          const matched = knownCompanies.length ? matchKnownCompany(clean.company, knownCompanies) : '';
+          if (matched) clean.company = matched;
+        }
+        if (clean.reels && clean.reels.length) {
+          clean.totalReels = Math.max(clean.totalReels, clean.reels.length);
+          while (clean.reels.length < clean.totalReels && clean.reels.length < 50) {
+            clean.reels.push({ name: 'Edit Cut', date: clean.deadline, time: null, priority: clean.priority, notes: '' });
+          }
+          if (clean.reels.some(r => Boolean(r.time))) clean.autoScheduleReels = true;
+        }
         const aiWarnings = Array.isArray(it.warnings)
           ? it.warnings.map(w => clampText(w, 160)).filter(Boolean).slice(0, 4)
           : [];
@@ -1187,6 +1399,13 @@
     const completedReels = Math.max(0, Math.min(totalReels, Math.round(Number(src.completedReels) || 0)));
     const ratePerReel = Math.max(0, Number(src.ratePerReel) || 0);
     const target = src.target === 'project' ? 'project' : (src.target === 'task' ? 'task' : (time ? 'schedule' : 'task'));
+    const reels = Array.isArray(src.reels)
+      ? src.reels.slice(0, 50).map(r => sanitizeReelEntry(r, date))
+      : [];
+    const finalTotalReels = reels.length ? Math.max(totalReels, reels.length) : totalReels;
+    const autoScheduleReels = src.autoScheduleReels !== undefined
+      ? Boolean(src.autoScheduleReels)
+      : reels.some(r => Boolean(r.time));
     return {
       target,
       title,
@@ -1197,11 +1416,13 @@
       time,
       durationMins,
       category: normalizeScheduleCategory(src.category),
-      totalReels,
+      totalReels: finalTotalReels,
       completedReels,
       status: normalizeProjectStatus(src.status),
       ratePerReel,
       autoCreateTasks: src.autoCreateTasks !== false,
+      autoScheduleReels,
+      reels,
       recurrence: normalizeRecurrence(src.recurrence),
       priority: normalizePriority(src.priority),
       notes: clampText(src.notes, MAX_NOTES_LEN),
@@ -1421,6 +1642,7 @@
     buildCompanyAliasEntries,
     matchKnownCompany,
     splitMultiVoiceCommands,
+    parseCompanyReelBreakdown,
     parseVoiceCommand,
     parseVoiceCommands,
     parseVoiceCommandWithGemini,

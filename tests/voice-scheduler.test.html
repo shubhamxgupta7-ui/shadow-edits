@@ -409,6 +409,71 @@
           assert(p.date === '2026-12-30', `date=${p.date}`);
         });
 
+        // --- 1D. COMPANY-FIRST PER-REEL BREAKDOWN TESTS ---
+        await test('company reel breakdown (local): named first/second/third reels with individual deadlines', () => {
+          const cmd = 'Food campaign shoot, 3 reels, first reel is burger unboxing for tomorrow, second reel is chef interview for Friday, third reel is kitchen tour deadline Monday';
+          const res = VS.parseVoiceCommands(cmd, ref, { lockedCompany: 'CORE (Abel)' });
+          assert(res.items.length === 1, `expected 1 project with 3 reels, got ${res.items.length}`);
+          const p = res.items[0];
+          assert(p.target === 'project', `target=${p.target}`);
+          assert(p.company === 'CORE (Abel)', `company=${p.company}`);
+          assert(/food/i.test(p.title), `title=${p.title}`);
+          assert(p.totalReels === 3 && p.reels.length === 3, `reels=${JSON.stringify(p.reels)}`);
+          assert(/burger unboxing/i.test(p.reels[0].name) && p.reels[0].date === '2026-12-30', `r0=${JSON.stringify(p.reels[0])}`);
+          assert(/chef interview/i.test(p.reels[1].name) && p.reels[1].date === '2027-01-01', `r1=${JSON.stringify(p.reels[1])}`);
+          assert(/kitchen tour/i.test(p.reels[2].name) && p.reels[2].date === '2027-01-04', `r2=${JSON.stringify(p.reels[2])}`);
+          assert(p.deadline === '2027-01-04', `deadline=${p.deadline}`);
+        });
+
+        await test('company reel breakdown (local): pads unnamed trailing reels & captures timed reel', () => {
+          const cmd = 'I have 3 reels, first reel is menu promo tomorrow at 4 pm, second reel is review Friday';
+          const res = VS.parseVoiceCommands(cmd, ref, { lockedCompany: 'Growing (Jowin)' });
+          const p = res.items[0];
+          assert(p.company === 'Growing (Jowin)', `company=${p.company}`);
+          assert(p.totalReels === 3 && p.reels.length === 3, `reels=${JSON.stringify(p.reels)}`);
+          assert(p.reels[0].time === '16:00' && p.autoScheduleReels === true, `r0 time=${p.reels[0].time} autoSched=${p.autoScheduleReels}`);
+          assert(p.reels[2].name === 'Edit Cut', `r2=${p.reels[2].name}`);
+        });
+
+        await test('company reel breakdown (gemini): locks company & preserves named reels array', async () => {
+          let sentBody = null;
+          const mockReelGemini = async (url, opts) => {
+            sentBody = JSON.parse(opts.body);
+            return {
+              ok: true,
+              json: async () => ({
+                steps: [{
+                  type: 'model_output',
+                  content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                      items: [{
+                        target: 'project', title: 'Food Campaign', company: 'WRONG', date: '2027-01-04', time: null, durationMins: 60,
+                        category: 'Editing', totalReels: 2, completedReels: 0, status: 'Not Started', ratePerReel: 3500, priority: 'Medium',
+                        recurrence: { freq: 'none', interval: 1, byDay: [] }, notes: '',
+                        reels: [
+                          { name: 'Burger Unboxing', date: '2026-12-30', time: '16:00', priority: 'High', notes: '' },
+                          { name: 'Chef Interview', date: '2027-01-01', time: null, priority: 'Medium', notes: '' }
+                        ],
+                        warnings: []
+                      }],
+                      globalWarnings: []
+                    })
+                  }]
+                }]
+              })
+            };
+          };
+          const res = await VS.parseVoiceCommandsWithGemini(
+            'Food campaign, 2 reels, first reel burger unboxing tomorrow 4 pm, second reel chef interview Friday',
+            ref,
+            { apiKey: 'AIzaTestReel', model: 'gemini-3.5-flash-lite', lockedCompany: 'CORE (Abel)', fetchImpl: mockReelGemini }
+          );
+          assert(sentBody.system_instruction.includes('LOCKED COMPANY SELECTED BY USER: "CORE (Abel)"'), 'locked company missing from Gemini prompt');
+          assert(res.items[0].company === 'CORE (Abel)', `lockedCompany not enforced: ${res.items[0].company}`);
+          assert(res.items[0].reels.length === 2 && res.items[0].reels[0].name === 'Burger Unboxing' && res.items[0].autoScheduleReels === true, `reels=${JSON.stringify(res.items[0].reels)}`);
+        });
+
         // --- 2. RECURRENCE & CALENDAR HELPERS ---
         await test('recurrence: weekly Monday matches Mon Jan 4 & Mon Jan 11, not Tue Jan 5', () => {
           const item = { date: '2027-01-04', recurrence: { freq: 'weekly', interval: 1, byDay: ['MO'] }, excludedDates: ['2027-01-18'] };
@@ -680,6 +745,38 @@
           assert(st.schedules.some(b => b.company === 'CORE (Abel)' && b.startTime === '10:00'), 'CORE schedule missing');
           assert(st.schedules.some(b => b.company === 'Growing (Jowin)' && b.startTime === '14:00'), 'GROWING schedule missing');
           assert(d.getElementById('modal-card').textContent.includes('Saved 2 Separate Items'), 'saved multi summary missing');
+          w.closeModal();
+        });
+
+        await test('integration: COMPANY-FIRST mic selection saves named reels + linked schedule blocks', () => {
+          w.localStorage.clear();
+          w.applyRemoteState({
+            companies: [
+              { id: 'c1', name: 'CORE (Abel)', contact: 'Abel', email: '', phone: '' },
+              { id: 'c2', name: 'Growing (Jowin)', contact: 'Jowin', email: '', phone: '' }
+            ],
+            projects: [], tasks: [], schedules: [], invoices: [], transactions: []
+          }, true);
+          w.openVoiceSchedulerModal();
+          assert(d.getElementById('voice-company-select'), 'company selector missing in mic modal');
+          w.setVoiceSelectedCompany('CORE (Abel)');
+          assert(d.getElementById('voice-company-select').value === 'CORE (Abel)', 'company not selected');
+          const inp = d.getElementById('voice-text-fallback-input');
+          inp.value = 'Food campaign, 2 reels, first reel is burger unboxing tomorrow at 4 pm, second reel is chef interview Friday';
+          w.parseTypedVoiceCommand({ preventDefault() {} });
+          assert(d.getElementById('voice-reels-breakdown'), 'per-reel breakdown UI missing');
+          assert(d.getElementById('voice-confirm-company').value === 'CORE (Abel)', 'company not locked on card');
+          assert(/burger unboxing/i.test(d.getElementById('voice-reel-name-0').value), `r0=${d.getElementById('voice-reel-name-0').value}`);
+          assert(/chef interview/i.test(d.getElementById('voice-reel-name-1').value), `r1=${d.getElementById('voice-reel-name-1').value}`);
+          assert(d.getElementById('voice-confirm-auto-schedule').checked === true, 'auto schedule should be checked when timed reel exists');
+          w.confirmSaveVoiceDraft({ preventDefault() {} });
+          const st = w.getCurrentState();
+          assert(st.projects.length === 1 && st.projects[0].company === 'CORE (Abel)' && st.projects[0].totalReels === 2, 'project not saved');
+          const grp = st.tasks.find(t => t.projectId === st.projects[0].id);
+          assert(grp && grp.subtasks.length === 2, 'named subtasks missing');
+          assert(/Burger Unboxing/i.test(grp.subtasks[0].name) && /Chef Interview/i.test(grp.subtasks[1].name), `subtasks=${JSON.stringify(grp.subtasks)}`);
+          assert(st.schedules.length === 2 && st.schedules.every(s => s.company === 'CORE (Abel)' && s.projectId === st.projects[0].id), `schedules=${JSON.stringify(st.schedules)}`);
+          assert(d.getElementById('modal-card').textContent.includes('Open Schedule'), 'Open Schedule button missing');
           w.closeModal();
         });
 
